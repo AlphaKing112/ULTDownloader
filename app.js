@@ -305,10 +305,21 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    function syncSectionTimesToTranscript() {
+        if (!sectionStartInput || !sectionEndInput || !transcriptStartInput || !transcriptEndInput) return;
+        const sVal = sectionStartInput.value.trim();
+        const eVal = sectionEndInput.value.trim();
+        if (sVal) transcriptStartInput.value = sVal;
+        if (eVal) transcriptEndInput.value = eVal;
+        document.querySelectorAll('.transcript-preset-pill').forEach(p => p.classList.remove('active'));
+        updateTranscriptDurationDisplay();
+    }
+
     if (sectionStartInput) {
         sectionStartInput.addEventListener('input', (e) => {
             if (e && e.isTrusted) manualStartEditActive = true;
             updateSectionDurationDisplay();
+            syncSectionTimesToTranscript();
             updateGeneratedCommand();
         });
     }
@@ -316,6 +327,7 @@ document.addEventListener('DOMContentLoaded', () => {
         sectionEndInput.addEventListener('input', (e) => {
             if (e && e.isTrusted) manualStartEditActive = true;
             updateSectionDurationDisplay();
+            syncSectionTimesToTranscript();
             updateGeneratedCommand();
         });
     }
@@ -2104,34 +2116,58 @@ document.addEventListener('DOMContentLoaded', () => {
         updateGeneratedCommand();
     };
 
+    window.nudgeTranscriptTime = function(targetType = 'start', deltaSec = 1) {
+        const targetId = targetType === 'start' ? 'transcript-start' : 'transcript-end';
+        const elem = document.getElementById(targetId);
+        if (!elem) return;
+        let curSec = parseTimestampToSeconds(elem.value);
+        if (targetType === 'end' && (!elem.value.trim() || elem.value.trim().toLowerCase() === 'full')) {
+            curSec = parseTimestampToSeconds(document.getElementById('transcript-start')?.value) + 60;
+        }
+        const nextSec = Math.max(0, Math.round(curSec + deltaSec));
+        manualStartEditActive = true;
+        elem.value = formatSecondsToHHMMSS(nextSec);
+        elem.dispatchEvent(new Event('input'));
+        updateTranscriptDurationDisplay();
+        updateGeneratedCommand();
+    };
+
     function stopClipPreviewLoop(pausePlayer = true) {
         if (clipPreviewLoopTimer) {
             clearInterval(clipPreviewLoopTimer);
             clipPreviewLoopTimer = null;
         }
         if (pausePlayer) pauseActivePlayer();
-        const btn = document.getElementById('btn-preview-clip-loop');
-        if (btn) {
-            btn.classList.remove('btn-preview-active');
-            btn.innerHTML = `<i class="fa-solid fa-repeat" style="color: #06b6d4;"></i> Preview Clip`;
-        }
+        ['btn-preview-clip-loop', 'btn-preview-transcript-loop'].forEach(btnId => {
+            const btn = document.getElementById(btnId);
+            if (btn) {
+                btn.classList.remove('btn-preview-active');
+                btn.innerHTML = `<i class="fa-solid fa-repeat" style="color: #06b6d4;"></i> Preview Clip`;
+            }
+        });
     }
 
-    window.toggleClipPreviewLoop = async function() {
+    window.toggleClipPreviewLoop = async function(source = 'section') {
         if (clipPreviewLoopTimer) {
             stopClipPreviewLoop(true);
             logToConsole('[Clip Preview] Stopped preview loop.', 'info');
             return;
         }
 
-        const url = document.getElementById('section-url')?.value.trim();
+        const isTranscript = source === 'transcript';
+        const urlId = isTranscript ? 'tags-url' : 'section-url';
+        const startId = isTranscript ? 'transcript-start' : 'section-start';
+        const endId = isTranscript ? 'transcript-end' : 'section-end';
+        const btnId = isTranscript ? 'btn-preview-transcript-loop' : 'btn-preview-clip-loop';
+
+        const url = document.getElementById(urlId)?.value.trim() || getPreferredActiveUrl();
         if (!url) {
             logToConsole('[Clip Preview] Paste a video link first to preview the clip.', 'error');
             return;
         }
 
-        const startSec = parseTimestampToSeconds(document.getElementById('section-start')?.value);
-        const endSec = parseTimestampToSeconds(document.getElementById('section-end')?.value);
+        const startSec = parseTimestampToSeconds(document.getElementById(startId)?.value);
+        const endSec = parseTimestampToSeconds(document.getElementById(endId)?.value);
         if (endSec <= startSec) {
             logToConsole('[Clip Preview] End time must be greater than Start time.', 'error');
             return;
@@ -2147,7 +2183,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        const btn = document.getElementById('btn-preview-clip-loop');
+        const btn = document.getElementById(btnId);
         if (btn) {
             btn.classList.add('btn-preview-active');
             btn.innerHTML = `<i class="fa-solid fa-stop" style="color: #ef4444;"></i> Stop Preview`;
@@ -2158,8 +2194,8 @@ document.addEventListener('DOMContentLoaded', () => {
         logToConsole(`[Clip Preview] Looping ${startStr} → ${endStr} in player...`, 'success');
 
         clipPreviewLoopTimer = setInterval(() => {
-            const curStart = parseTimestampToSeconds(document.getElementById('section-start')?.value);
-            const curEnd = parseTimestampToSeconds(document.getElementById('section-end')?.value);
+            const curStart = parseTimestampToSeconds(document.getElementById(startId)?.value);
+            const curEnd = parseTimestampToSeconds(document.getElementById(endId)?.value);
             const curPos = getPlayerCurrentTime();
             if (curEnd > curStart && curPos >= curEnd) {
                 seekAndPlayPlayer(curStart);
@@ -2272,6 +2308,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
             updateSectionDurationDisplay();
+            syncSectionTimesToTranscript();
             updateGeneratedCommand();
         } else if (activeTabId === 'tab-yt-thumbnail') {
             const thumbTsInput = document.getElementById('thumb-timestamp');
@@ -2321,6 +2358,27 @@ document.addEventListener('DOMContentLoaded', () => {
             targetElem.value = formattedTime;
             targetElem.dispatchEvent(new Event('input'));
             logToConsole(`[Timestamp Marked] Set ${targetType.toUpperCase()} time to player position: ${formattedTime} (${Math.floor(currentSec)}s)`, 'success');
+            updateGeneratedCommand();
+        }
+    };
+
+    window.markTranscriptTimestamp = function(targetType = 'start') {
+        const html5Video = document.getElementById('direct-html5-player');
+        const currentSec = getPlayerCurrentTime();
+        if (currentSec <= 0 && activePlayerType === 'none' && !html5Video) {
+            logToConsole('[Timestamp] Play or scrub the video in the embedded player above to capture exact timestamps.', 'system');
+            return;
+        }
+
+        const formattedTime = formatSecondsToHHMMSS(currentSec);
+        const targetInputId = targetType === 'start' ? 'transcript-start' : 'transcript-end';
+        const targetElem = document.getElementById(targetInputId);
+
+        if (targetElem) {
+            manualStartEditActive = true;
+            targetElem.value = formattedTime;
+            targetElem.dispatchEvent(new Event('input'));
+            logToConsole(`[Transcript Timestamp] Set ${targetType.toUpperCase()} time to player position: ${formattedTime} (${Math.floor(currentSec)}s)`, 'success');
             updateGeneratedCommand();
         }
     };

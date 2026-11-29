@@ -633,13 +633,37 @@
                                     <div class="input-wrapper">
                                         <input type="text" id="transcript-start" placeholder="00:00:00" value="00:00:00">
                                     </div>
+                                    <div class="timestamp-nudge-row">
+                                        <button type="button" class="nudge-btn" onclick="nudgeTranscriptTime('start', -5)" title="Subtract 5 seconds">-5s</button>
+                                        <button type="button" class="nudge-btn" onclick="nudgeTranscriptTime('start', -1)" title="Subtract 1 second">-1s</button>
+                                        <button type="button" class="nudge-btn" onclick="nudgeTranscriptTime('start', 1)" title="Add 1 second">+1s</button>
+                                        <button type="button" class="nudge-btn" onclick="nudgeTranscriptTime('start', 5)" title="Add 5 seconds">+5s</button>
+                                    </div>
                                 </div>
                                 <div class="form-group flex-1">
                                     <label for="transcript-end"><i class="fa-regular fa-clock"></i> End Time (Optional)</label>
                                     <div class="input-wrapper">
                                         <input type="text" id="transcript-end" placeholder="00:01:00" value="00:01:00">
                                     </div>
+                                    <div class="timestamp-nudge-row">
+                                        <button type="button" class="nudge-btn" onclick="nudgeTranscriptTime('end', -5)" title="Subtract 5 seconds">-5s</button>
+                                        <button type="button" class="nudge-btn" onclick="nudgeTranscriptTime('end', -1)" title="Subtract 1 second">-1s</button>
+                                        <button type="button" class="nudge-btn" onclick="nudgeTranscriptTime('end', 1)" title="Add 1 second">+1s</button>
+                                        <button type="button" class="nudge-btn" onclick="nudgeTranscriptTime('end', 5)" title="Add 5 seconds">+5s</button>
+                                    </div>
                                 </div>
+                            </div>
+
+                            <div class="form-row timestamp-quick-actions">
+                                <button type="button" class="btn btn-secondary btn-sm flex-1" onclick="markTranscriptTimestamp('start')" title="Set Start Time from current video player position">
+                                    <i class="fa-solid fa-play" style="color: #22c55e;"></i> Set Start
+                                </button>
+                                <button type="button" class="btn btn-secondary btn-sm flex-1" id="btn-preview-transcript-loop" onclick="toggleClipPreviewLoop('transcript')" title="Play and loop your Start → End transcript range inside the video player">
+                                    <i class="fa-solid fa-repeat" style="color: #06b6d4;"></i> Preview Clip
+                                </button>
+                                <button type="button" class="btn btn-secondary btn-sm flex-1" onclick="markTranscriptTimestamp('end')" title="Set End Time from current video player position">
+                                    <i class="fa-solid fa-stop" style="color: #ef4444;"></i> Set End
+                                </button>
                             </div>
 
                             <!-- 1-Click Quick Range Presets -->
@@ -1113,6 +1137,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-    <script src="app.js?v=4.9"></script>
+    <script src="app.js?v=5.0"></script>
 </body>
 </html>
