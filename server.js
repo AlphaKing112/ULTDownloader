@@ -573,10 +573,12 @@ async function fetchTwitchChannelVideos(username, type, range = 'all', page = 1)
 const clipPreviewCache = new Map(); // slug -> { expires, url }
 const CLIP_PREVIEW_CACHE_MS = 30 * 60 * 1000;
 
-async function fetchTwitchClipPreviewUrl(slug) {
+async function fetchTwitchClipPreviewUrl(slug, quality = 'preview') {
     const cleanSlug = String(slug || '').trim().replace(/^.*\/clip\//, '').replace(/\?.*$/, '');
     if (!cleanSlug) throw new Error('Clip slug required');
-    const cached = clipPreviewCache.get(cleanSlug);
+    const qualityMode = quality === 'best' ? 'best' : 'preview';
+    const cacheKey = `${cleanSlug}:${qualityMode}`;
+    const cached = clipPreviewCache.get(cacheKey);
     if (cached && cached.expires > Date.now()) return cached.url;
 
     const deviceId = crypto.randomBytes(16).toString('hex');
@@ -617,12 +619,18 @@ async function fetchTwitchClipPreviewUrl(slug) {
                     }
                     const token = encodeURIComponent(clip.playbackAccessToken.value);
                     const sig = clip.playbackAccessToken.signature;
-                    // Prefer 480 or 360 for high-performance instant thumbnail hover preview
-                    const q = clip.videoQualities.find(v => v.quality === '480') ||
-                              clip.videoQualities.find(v => v.quality === '360') ||
-                              clip.videoQualities[clip.videoQualities.length - 1];
+                    let q;
+                    if (qualityMode === 'best') {
+                        const sorted = [...clip.videoQualities].sort((a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0));
+                        q = sorted[0];
+                    } else {
+                        // Prefer 480 or 360 for high-performance instant thumbnail hover preview
+                        q = clip.videoQualities.find(v => v.quality === '480') ||
+                            clip.videoQualities.find(v => v.quality === '360') ||
+                            clip.videoQualities[clip.videoQualities.length - 1];
+                    }
                     const directUrl = `${q.sourceURL}?sig=${sig}&token=${token}`;
-                    setBoundedCache(clipPreviewCache, cleanSlug, { expires: Date.now() + CLIP_PREVIEW_CACHE_MS, url: directUrl }, 80);
+                    setBoundedCache(clipPreviewCache, cacheKey, { expires: Date.now() + CLIP_PREVIEW_CACHE_MS, url: directUrl }, 80);
                     resolve(directUrl);
                 } catch (e) {
                     reject(e);
@@ -1195,9 +1203,10 @@ const server = http.createServer((req, res) => {
         }
 
         if (platform === 'twitch') {
-            fetchTwitchClipPreviewUrl(slug).then(previewUrl => {
+            const quality = (parsedUrl.searchParams.get('quality') || 'preview').toLowerCase();
+            fetchTwitchClipPreviewUrl(slug, quality).then(previewUrl => {
                 res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: true, platform, slug, previewUrl }));
+                res.end(JSON.stringify({ success: true, platform, slug, quality, previewUrl }));
             }).catch(err => {
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ success: false, error: err.message }));
