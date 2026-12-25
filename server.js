@@ -928,12 +928,31 @@ async function searchYouTubeChannelByName(query) {
         return n * mult;
     };
 
-    const qHandle = query.trim().toLowerCase().replace(/^@/, '');
-    const exactHandleMatch = candidates.find(c => c.canonicalBaseUrl.toLowerCase().replace(/^\/@/, '') === qHandle);
-    const topSubs = parseSubNum(candidates[0].subsText);
-    const exactSubs = exactHandleMatch ? parseSubNum(exactHandleMatch.subsText) : 0;
-    // Prefer exact handle only when it isn't dwarfed by YouTube's top-ranked channel (e.g. "KumaMonster" -> 15.1K @kumamonster_tv vs 1-sub @KumaMonster)
-    const chosen = (exactHandleMatch && exactSubs >= topSubs * 0.25) ? exactHandleMatch : candidates[0];
+    const norm = (s) => String(s || '').toLowerCase().replace(/^\/?@/, '').replace(/[^a-z0-9]+/g, '');
+    const qRaw = query.trim().toLowerCase().replace(/^@/, '');
+    const qNorm = norm(query);
+
+    let chosen = candidates[0];
+    let bestScore = -Infinity;
+    candidates.forEach((c, idx) => {
+        const titleNorm = norm(c.title);
+        const handleRaw = c.canonicalBaseUrl.toLowerCase().replace(/^\/@/, '');
+        const handleNorm = norm(handleRaw);
+        const subs = parseSubNum(c.subsText);
+
+        let matchScore = 0;
+        if (handleRaw === qRaw && qRaw) matchScore = 115;
+        else if ((titleNorm && titleNorm === qNorm) || (handleNorm && handleNorm === qNorm)) matchScore = 100;
+        else if (qNorm && (titleNorm.includes(qNorm) || handleNorm.includes(qNorm) || qNorm.includes(titleNorm))) matchScore = 60;
+
+        const popScore = Math.log10(Math.max(0, subs) + 1) * 14;
+        const rankBonus = (candidates.length - idx) * 1.5;
+        const total = matchScore + popScore + rankBonus;
+        if (total > bestScore) {
+            bestScore = total;
+            chosen = c;
+        }
+    });
     return {
         channelId: chosen.channelId,
         title: chosen.title,
@@ -947,11 +966,12 @@ async function extractYouTubeVideoHtmlMeta(videoUrlOrId) {
     const vid = extractYouTubeVideoId(videoUrlOrId) || (String(videoUrlOrId || '').length === 11 ? String(videoUrlOrId) : '');
     if (!vid) return null;
 
-    // 1. Fast InnerTube JSON API (~150ms, ~20KB) — returns full videoDetails.keywords & category even on cloud IPs!
+    // 1. Fast InnerTube JSON API (~150ms, ~20KB) — returns full videoDetails.keywords & category!
     const innerTubeClients = [
         { clientName: 'WEB', clientVersion: '2.20261201.00.00', hl: 'en', gl: 'US' },
-        { clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', clientVersion: '2.0', hl: 'en', gl: 'US' }
+        { clientName: 'MWEB', clientVersion: '2.20261201.00.00', hl: 'en', gl: 'US' }
     ];
+    const ytCookieHdr = getYouTubeCookieHeader();
     let bestPartial = null;
     for (const clientCtx of innerTubeClients) {
         try {
@@ -962,6 +982,7 @@ async function extractYouTubeVideoHtmlMeta(videoUrlOrId) {
                 'Origin': 'https://www.youtube.com',
                 'Referer': `https://www.youtube.com/watch?v=${vid}`
             };
+            if (ytCookieHdr) headers.Cookie = `${YT_HTML_HEADERS.Cookie}; ${ytCookieHdr}`;
             const ir = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
                 method: 'POST',
                 headers,
@@ -1123,23 +1144,43 @@ async function fetchYouTubeChannelMetadata(target) {
         try {
             const rssRes = await fetchYouTubePageText(`https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`, 6000);
             if (rssRes.ok && rssRes.text && rssRes.text.includes('<entry>')) {
-                recentVideos = [...rssRes.text.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].slice(0, 8).map(m => {
+                const addTagVote = (rawTag, weight = 1) => {
+                    const clean = String(rawTag || '').replace(/^#+/, '').trim();
+                    if (!clean || clean.length < 2) return;
+                    const low = clean.toLowerCase();
+                    const prev = tagFreq.get(low);
+                    if (prev) prev.count += weight;
+                    else tagFreq.set(low, { label: clean, count: weight });
+                };
+
+                const allEntries = [...rssRes.text.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map(m => {
                     const e = m[1];
                     const id = (e.match(/<yt:videoId>([^<]+)<\/yt:videoId>/) || [])[1] || '';
                     const vTitle = decodeXmlEntities((e.match(/<title>([^<]+)<\/title>/) || [])[1] || '');
+                    const vDesc = decodeXmlEntities((e.match(/<media:description>([\s\S]*?)<\/media:description>/) || [])[1] || '');
                     const viewsNum = parseInt((e.match(/<media:statistics\s+views="([^"]+)"/) || [])[1] || '0', 10) || 0;
                     const published = (e.match(/<published>([^<]+)<\/published>/) || [])[1] || '';
+                    const hashtags = (vDesc.match(/#[A-Za-z0-9_]{2,40}/g) || []).map(h => h.slice(1));
+                    for (const h of hashtags) addTagVote(h, 1);
                     return {
                         id,
                         title: vTitle,
                         url: `https://www.youtube.com/watch?v=${id}`,
                         thumbnail: `https://i.ytimg.com/vi/${id}/mqdefault.jpg`,
                         views: viewsNum,
-                        published: published ? published.slice(0, 10) : ''
+                        published: published ? published.slice(0, 10) : '',
+                        hashtagCount: hashtags.length
                     };
                 }).filter(v => v.id);
 
-                // Inspect up to 6 recent videos in parallel to aggregate channel categories & top SEO video tags
+                // Also harvest any #hashtags in the channel About description
+                for (const h of (description.match(/#[A-Za-z0-9_]{2,40}/g) || [])) {
+                    addTagVote(h.slice(1), 2);
+                }
+
+                recentVideos = allEntries.slice(0, 8);
+
+                // Inspect up to 6 recent videos in parallel via InnerTube for hidden SEO tags & categories
                 const inspectList = recentVideos.slice(0, 6);
                 const settled = await Promise.allSettled(inspectList.map(v => extractYouTubeVideoHtmlMeta(v.id)));
                 settled.forEach((res, idx) => {
@@ -1148,16 +1189,14 @@ async function fetchYouTubeChannelMetadata(target) {
                     if (info.category) categoriesSet.add(info.category);
                     if (recentVideos[idx]) {
                         recentVideos[idx].duration = info.duration_string || '';
-                        recentVideos[idx].tagCount = info.keywords.length;
+                        recentVideos[idx].tagCount = info.keywords.length || recentVideos[idx].hashtagCount || 0;
                     }
-                    for (const kw of info.keywords) {
-                        const clean = String(kw || '').trim();
-                        if (!clean) continue;
-                        const low = clean.toLowerCase();
-                        const prev = tagFreq.get(low);
-                        if (prev) prev.count += 1;
-                        else tagFreq.set(low, { label: clean, count: 1 });
-                    }
+                    for (const kw of info.keywords) addTagVote(kw, 2);
+                });
+
+                recentVideos.forEach(v => {
+                    if (typeof v.tagCount !== 'number' && v.hashtagCount > 0) v.tagCount = v.hashtagCount;
+                    delete v.hashtagCount;
                 });
             }
         } catch (e) {}
@@ -3240,6 +3279,7 @@ const server = http.createServer((req, res) => {
                 ytStreamCache.clear();
                 ytStoryboardCache.clear();
                 ytFrameResultCache.clear();
+                ytChannelMetaCache.clear();
             };
 
             if (action === 'clear') {
