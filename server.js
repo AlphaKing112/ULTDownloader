@@ -734,9 +734,14 @@ const YT_HTML_HEADERS = {
     'Cookie': 'CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg; PREF=hl=en'
 };
 
-async function fetchYouTubePageText(targetUrl, timeoutMs = 10000) {
+async function fetchYouTubePageText(targetUrl, timeoutMs = 10000, { useCookies = false } = {}) {
+    const headers = { ...YT_HTML_HEADERS };
+    if (useCookies) {
+        const ck = getYouTubeCookieHeader();
+        if (ck) headers.Cookie = `${YT_HTML_HEADERS.Cookie}; ${ck}`;
+    }
     const resp = await fetch(targetUrl, {
-        headers: YT_HTML_HEADERS,
+        headers,
         redirect: 'follow',
         signal: AbortSignal.timeout(timeoutMs)
     });
@@ -941,18 +946,37 @@ async function searchYouTubeChannelByName(query) {
 async function extractYouTubeVideoHtmlMeta(videoUrlOrId) {
     const vid = extractYouTubeVideoId(videoUrlOrId) || (String(videoUrlOrId || '').length === 11 ? String(videoUrlOrId) : '');
     if (!vid) return null;
-    const res = await fetchYouTubePageText(`https://www.youtube.com/watch?v=${vid}`, 7500);
+    const res = await fetchYouTubePageText(`https://www.youtube.com/watch?v=${vid}`, 8500, { useCookies: true });
     if (!res.ok || !res.text) return null;
-    const pr = extractJsonAfterMarker(res.text, 'var ytInitialPlayerResponse =');
-    if (!pr || !pr.videoDetails) return null;
-    const vd = pr.videoDetails || {};
-    const mf = pr.microformat?.playerMicroformatRenderer || {};
+    const html = res.text;
+    const pr = extractJsonAfterMarker(html, 'var ytInitialPlayerResponse =');
+    const vd = pr?.videoDetails || {};
+    const mf = pr?.microformat?.playerMicroformatRenderer || {};
+
+    // Also parse <meta name="keywords"> and <meta itemprop="genre"> (works even on cloud IPs when playerResponse is gated!)
+    const metaKwRaw = (html.match(/<meta\s+name="keywords"\s+content="([^"]*)"/i) || [])[1] || '';
+    const metaKwList = decodeXmlEntities(metaKwRaw)
+        .split(',')
+        .map(s => s.trim())
+        .filter(s => s && !/^(?:video|sharing|camera phone|video phone|free|upload)$/i.test(s));
+    const metaGenre = decodeXmlEntities((html.match(/<meta\s+itemprop="genre"\s+content="([^"]*)"/i) || [])[1] || '').trim();
+    const ogTitle = decodeXmlEntities((html.match(/<meta\s+property="og:title"\s+content="([^"]*)"/i) || [])[1] || '').trim();
+    const ogDesc = decodeXmlEntities((html.match(/<meta\s+property="og:description"\s+content="([^"]*)"/i) || [])[1] || '').trim();
+
+    const keywords = dedupeStringsPreserveOrder([
+        ...(Array.isArray(vd.keywords) ? vd.keywords : []),
+        ...metaKwList
+    ]);
+    const title = vd.title || mf.title?.simpleText || ogTitle || '';
+    const category = mf.category || metaGenre || '';
+    if (!title && !keywords.length && !category) return null;
+
     return {
         id: vid,
-        title: vd.title || mf.title?.simpleText || '',
-        description: vd.shortDescription || mf.description?.simpleText || '',
-        keywords: Array.isArray(vd.keywords) ? vd.keywords : [],
-        category: mf.category || '',
+        title,
+        description: vd.shortDescription || mf.description?.simpleText || ogDesc || '',
+        keywords,
+        category,
         channel: vd.author || mf.ownerChannelName || '',
         channelId: vd.channelId || mf.externalChannelId || '',
         view_count: vd.viewCount ? parseInt(vd.viewCount, 10) || null : null,
