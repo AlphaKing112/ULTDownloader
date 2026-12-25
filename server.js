@@ -695,6 +695,7 @@ const ytStoryboardCache = new Map(); // videoId -> { info, expires }
 const ytCoverCache = new Map(); // videoId -> { url, qualityLabel, width, height, expires }
 const ytStreamCache = new Map(); // videoId -> { url, expires }
 const ytFrameResultCache = new Map(); // dedupeKey -> { data, expires } (max 8 entries)
+const ytChannelMetaCache = new Map(); // normalizedKey -> { metadata, expires } (max 40 entries)
 const inFlightFrameExtractions = new Map(); // `${videoId}:${sec}:${ext}` -> Promise
 
 function getYouTubeCookieHeader() {
@@ -725,6 +726,408 @@ function extractYouTubeVideoId(rawUrl = '') {
     const queryMatch = str.match(/[?&]v=([A-Za-z0-9_-]{11})(?:[&#]|$)/i);
     if (queryMatch && queryMatch[1]) return queryMatch[1];
     return '';
+}
+
+const YT_HTML_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Cookie': 'CONSENT=YES+cb.20210328-17-p0.en+FX+999; SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg; PREF=hl=en'
+};
+
+async function fetchYouTubePageText(targetUrl, timeoutMs = 10000) {
+    const resp = await fetch(targetUrl, {
+        headers: YT_HTML_HEADERS,
+        redirect: 'follow',
+        signal: AbortSignal.timeout(timeoutMs)
+    });
+    const text = await resp.text();
+    return { status: resp.status, ok: resp.ok, url: resp.url || targetUrl, text };
+}
+
+function extractJsonAfterMarker(html, marker) {
+    const markerIdx = html.indexOf(marker);
+    if (markerIdx === -1) return null;
+    const startIdx = html.indexOf('{', markerIdx + marker.length);
+    if (startIdx === -1) return null;
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    for (let i = startIdx; i < html.length; i++) {
+        const ch = html[i];
+        if (inStr) {
+            if (escaped) escaped = false;
+            else if (ch === '\\') escaped = true;
+            else if (ch === '"') inStr = false;
+        } else {
+            if (ch === '"') inStr = true;
+            else if (ch === '{') depth++;
+            else if (ch === '}') {
+                depth--;
+                if (depth === 0) {
+                    try {
+                        return JSON.parse(html.slice(startIdx, i + 1));
+                    } catch (e) {
+                        return null;
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+function findJsonNodesByKey(obj, targetKey, out = []) {
+    if (!obj || typeof obj !== 'object') return out;
+    if (Array.isArray(obj)) {
+        for (const item of obj) findJsonNodesByKey(item, targetKey, out);
+        return out;
+    }
+    for (const [k, v] of Object.entries(obj)) {
+        if (k === targetKey) out.push(v);
+        else findJsonNodesByKey(v, targetKey, out);
+    }
+    return out;
+}
+
+function parseYouTubeKeywords(rawKw) {
+    if (!rawKw) return [];
+    const results = [];
+    const seen = new Set();
+    const re = /"([^"]+)"|(\S+)/g;
+    let m;
+    while ((m = re.exec(String(rawKw))) !== null) {
+        const tag = (m[1] || m[2] || '').trim();
+        const key = tag.toLowerCase();
+        if (tag && !seen.has(key)) {
+            seen.add(key);
+            results.push(tag);
+        }
+    }
+    return results;
+}
+
+function dedupeStringsPreserveOrder(list) {
+    const out = [];
+    const seen = new Set();
+    for (const item of list) {
+        const clean = String(item || '').trim();
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (!seen.has(key)) {
+            seen.add(key);
+            out.push(clean);
+        }
+    }
+    return out;
+}
+
+function decodeXmlEntities(str = '') {
+    return String(str)
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&#39;/g, "'")
+        .replace(/&apos;/g, "'")
+        .replace(/&quot;/g, '"');
+}
+
+function formatDurationSeconds(secVal) {
+    const total = Math.max(0, Math.floor(Number(secVal) || 0));
+    if (!total) return '';
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return h > 0
+        ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+        : `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function classifyMetadataTarget(rawInput = '') {
+    const input = String(rawInput || '').trim();
+    if (!input) return { kind: 'empty' };
+
+    // 1. Explicit YouTube video URL
+    if (extractYouTubeVideoId(input)) {
+        const normalized = /^https?:\/\//i.test(input) ? input : `https://${input}`;
+        return { kind: 'video', url: normalized };
+    }
+
+    // 2. Other platform URLs (Twitch, Kick, TikTok, etc.)
+    const hasHttp = /^https?:\/\//i.test(input);
+    const isYtDomain = /(?:^|\/\/|(?:www\.|m\.))youtube\.com/i.test(input) || /(?:^|\/\/)youtu\.be/i.test(input);
+    if ((hasHttp || /^(?:www\.)?(?:twitch\.tv|clips\.twitch\.tv|kick\.com|tiktok\.com|instagram\.com|x\.com|twitter\.com)\//i.test(input)) && !isYtDomain) {
+        const normalized = hasHttp ? input : `https://${input}`;
+        return { kind: 'video', url: normalized };
+    }
+
+    // 3. YouTube Channel URL (/@handle, /channel/UC..., /c/..., /user/..., or custom /slug)
+    if (isYtDomain) {
+        const withProto = hasHttp ? input : `https://${input}`;
+        try {
+            const parsed = new URL(withProto);
+            const parts = parsed.pathname.split('/').filter(Boolean);
+            const first = parts[0] || '';
+            const second = parts[1] || '';
+            const nonChannelPaths = new Set(['watch', 'results', 'feed', 'playlist', 'shorts', 'live', 'embed', 'clip', 'gaming', 'music', 'premium', 'account']);
+            if (first.startsWith('@')) {
+                return { kind: 'channel', directUrl: `https://www.youtube.com/${first}`, handle: first, query: first.slice(1), preferDirect: true };
+            }
+            if ((first === 'channel' || first === 'c' || first === 'user') && second) {
+                return { kind: 'channel', directUrl: `https://www.youtube.com/${first}/${second}`, channelId: first === 'channel' ? second : '', query: second, preferDirect: true };
+            }
+            if (first && !nonChannelPaths.has(first.toLowerCase())) {
+                return { kind: 'channel', directUrl: `https://www.youtube.com/${first}`, query: first, preferDirect: true };
+            }
+        } catch (e) {}
+        return { kind: 'video', url: withProto };
+    }
+
+    // 4. Explicit YouTube @handle (e.g. @kumamonster_tv)
+    if (input.startsWith('@') && !/\s/.test(input)) {
+        const cleanHandle = input.replace(/[\/?#].*$/, '');
+        return { kind: 'channel', directUrl: `https://www.youtube.com/${cleanHandle}`, handle: cleanHandle, query: cleanHandle.slice(1), preferDirect: true };
+    }
+
+    // 5. Raw YouTube Channel ID (UC + 22 chars)
+    if (/^UC[A-Za-z0-9_-]{20,}$/.test(input)) {
+        return { kind: 'channel', directUrl: `https://www.youtube.com/channel/${input}`, channelId: input, query: input, preferDirect: true };
+    }
+
+    // 6. Plain YouTuber name or handle without @ (e.g. "KumaMonster", "kumamonster_tv", "MrBeast")
+    return { kind: 'channel', query: input, preferSearch: true };
+}
+
+async function searchYouTubeChannelByName(query) {
+    const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=EgIQAg%3D%3D`;
+    const res = await fetchYouTubePageText(searchUrl, 10000);
+    if (!res.ok || !res.text) return null;
+    const data = extractJsonAfterMarker(res.text, 'var ytInitialData =');
+    if (!data) return null;
+    const renderers = findJsonNodesByKey(data, 'channelRenderer');
+    if (!renderers.length) return null;
+
+    const candidates = renderers.slice(0, 8).map(c => ({
+        channelId: c.channelId || '',
+        title: c.title?.simpleText || c.title?.runs?.[0]?.text || '',
+        canonicalBaseUrl: c.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || '',
+        subsText: c.videoCountText?.simpleText || c.subscriberCountText?.simpleText || ''
+    })).filter(c => c.channelId || c.canonicalBaseUrl);
+
+    if (!candidates.length) return null;
+
+    const parseSubNum = (str) => {
+        const m = String(str || '').replace(/,/g, '').match(/([0-9]+(?:\.[0-9]+)?)\s*([KMB])?/i);
+        if (!m) return 0;
+        const n = parseFloat(m[1]) || 0;
+        const mult = m[2] ? ({ k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1) : 1;
+        return n * mult;
+    };
+
+    const qHandle = query.trim().toLowerCase().replace(/^@/, '');
+    const exactHandleMatch = candidates.find(c => c.canonicalBaseUrl.toLowerCase().replace(/^\/@/, '') === qHandle);
+    const topSubs = parseSubNum(candidates[0].subsText);
+    const exactSubs = exactHandleMatch ? parseSubNum(exactHandleMatch.subsText) : 0;
+    // Prefer exact handle only when it isn't dwarfed by YouTube's top-ranked channel (e.g. "KumaMonster" -> 15.1K @kumamonster_tv vs 1-sub @KumaMonster)
+    const chosen = (exactHandleMatch && exactSubs >= topSubs * 0.25) ? exactHandleMatch : candidates[0];
+    return {
+        channelId: chosen.channelId,
+        title: chosen.title,
+        url: chosen.canonicalBaseUrl
+            ? `https://www.youtube.com${chosen.canonicalBaseUrl}`
+            : `https://www.youtube.com/channel/${chosen.channelId}`
+    };
+}
+
+async function extractYouTubeVideoHtmlMeta(videoUrlOrId) {
+    const vid = extractYouTubeVideoId(videoUrlOrId) || (String(videoUrlOrId || '').length === 11 ? String(videoUrlOrId) : '');
+    if (!vid) return null;
+    const res = await fetchYouTubePageText(`https://www.youtube.com/watch?v=${vid}`, 7500);
+    if (!res.ok || !res.text) return null;
+    const pr = extractJsonAfterMarker(res.text, 'var ytInitialPlayerResponse =');
+    if (!pr || !pr.videoDetails) return null;
+    const vd = pr.videoDetails || {};
+    const mf = pr.microformat?.playerMicroformatRenderer || {};
+    return {
+        id: vid,
+        title: vd.title || mf.title?.simpleText || '',
+        description: vd.shortDescription || mf.description?.simpleText || '',
+        keywords: Array.isArray(vd.keywords) ? vd.keywords : [],
+        category: mf.category || '',
+        channel: vd.author || mf.ownerChannelName || '',
+        channelId: vd.channelId || mf.externalChannelId || '',
+        view_count: vd.viewCount ? parseInt(vd.viewCount, 10) || null : null,
+        lengthSeconds: parseInt(vd.lengthSeconds || '0', 10) || 0,
+        duration_string: formatDurationSeconds(vd.lengthSeconds)
+    };
+}
+
+async function fetchYouTubeChannelMetadata(target) {
+    const cacheKey = (target.directUrl || target.query || '').toLowerCase().trim();
+    const cached = ytChannelMetaCache.get(cacheKey);
+    if (cached && cached.expires > Date.now()) {
+        return cached.metadata;
+    }
+
+    const fetchAboutPage = async (baseChannelUrl) => {
+        const cleanBase = baseChannelUrl.replace(/\/(?:featured|videos|shorts|streams|playlists|community|channels|about)\/?$/i, '').replace(/\/$/, '');
+        const res = await fetchYouTubePageText(`${cleanBase}/about`, 10000);
+        if (!res.ok || !res.text) return null;
+        const data = extractJsonAfterMarker(res.text, 'var ytInitialData =');
+        if (!data) return null;
+        const meta = data?.metadata?.channelMetadataRenderer;
+        const about = findJsonNodesByKey(data, 'aboutChannelViewModel')[0] || null;
+        if (!meta?.title && !about?.channelId) return null;
+        return { data, meta: meta || {}, about: about || {}, resolvedUrl: res.url };
+    };
+
+    let page = null;
+    if (target.preferDirect && target.directUrl) {
+        page = await fetchAboutPage(target.directUrl);
+        if (!page && target.query) {
+            const searched = await searchYouTubeChannelByName(target.query);
+            if (searched?.url) page = await fetchAboutPage(searched.url);
+        }
+    } else if (target.query) {
+        const searched = await searchYouTubeChannelByName(target.query);
+        if (searched?.url) page = await fetchAboutPage(searched.url);
+        if (!page && !/\s/.test(target.query)) {
+            page = await fetchAboutPage(`https://www.youtube.com/@${encodeURIComponent(target.query.replace(/^@/, ''))}`);
+        }
+    }
+
+    if (!page) {
+        throw new Error(`Could not find a YouTube channel matching "${target.query || target.directUrl}". Check the spelling or paste the full YouTube channel link.`);
+    }
+
+    const { data, meta, about } = page;
+    const micro = data?.microformat?.microformatDataRenderer || {};
+    const channelId = about.channelId || meta.externalId || '';
+    const title = meta.title || micro.title || target.query || 'YouTube Channel';
+    const rawCanonical = about.canonicalChannelUrl || meta.vanityChannelUrl || meta.channelUrl || '';
+    const canonicalUrl = rawCanonical
+        ? rawCanonical.replace(/^http:\/\//i, 'https://')
+        : (channelId ? `https://www.youtube.com/channel/${channelId}` : (target.directUrl || ''));
+    const handleMatch = canonicalUrl.match(/youtube\.com\/(@[^\/?#]+)/i);
+    const handle = handleMatch ? handleMatch[1] : (target.handle || '');
+
+    const avatarThumbs = meta.avatar?.thumbnails || [];
+    const avatar = avatarThumbs.length ? avatarThumbs[avatarThumbs.length - 1].url : '';
+    const description = (about.description || meta.description || micro.description || '').trim();
+    const subscriberCount = (about.subscriberCountText || '').trim();
+    const viewCountText = (about.viewCountText || '').trim();
+    const numericViews = viewCountText ? (parseInt(viewCountText.replace(/[^0-9]/g, ''), 10) || null) : null;
+    const videoCountText = (about.videoCountText || '').trim();
+    const joinedDate = (about.joinedDateText?.content || '').trim();
+    const country = (about.country || '').trim();
+
+    const links = (about.links || []).map(l => {
+        const vm = l?.channelExternalLinkViewModel;
+        const linkTitle = vm?.title?.content || '';
+        const linkDisplay = vm?.link?.content || '';
+        if (!linkDisplay) return null;
+        const href = /^https?:\/\//i.test(linkDisplay) ? linkDisplay : `https://${linkDisplay}`;
+        return { title: linkTitle || linkDisplay, url: href, display: linkDisplay };
+    }).filter(Boolean).slice(0, 8);
+
+    // 1. Official YouTube Studio channel keywords
+    const studioChannelTags = dedupeStringsPreserveOrder([
+        ...(Array.isArray(micro.tags) ? micro.tags : []),
+        ...parseYouTubeKeywords(meta.keywords)
+    ]);
+
+    // 2. Fetch recent uploads via official YouTube RSS feed (<300ms) + extract tags/categories from latest videos in parallel
+    let recentVideos = [];
+    const tagFreq = new Map(); // lower -> { label, count }
+    const categoriesSet = new Set();
+
+    if (channelId) {
+        try {
+            const rssRes = await fetchYouTubePageText(`https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`, 6000);
+            if (rssRes.ok && rssRes.text && rssRes.text.includes('<entry>')) {
+                recentVideos = [...rssRes.text.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].slice(0, 8).map(m => {
+                    const e = m[1];
+                    const id = (e.match(/<yt:videoId>([^<]+)<\/yt:videoId>/) || [])[1] || '';
+                    const vTitle = decodeXmlEntities((e.match(/<title>([^<]+)<\/title>/) || [])[1] || '');
+                    const viewsNum = parseInt((e.match(/<media:statistics\s+views="([^"]+)"/) || [])[1] || '0', 10) || 0;
+                    const published = (e.match(/<published>([^<]+)<\/published>/) || [])[1] || '';
+                    return {
+                        id,
+                        title: vTitle,
+                        url: `https://www.youtube.com/watch?v=${id}`,
+                        thumbnail: `https://i.ytimg.com/vi/${id}/mqdefault.jpg`,
+                        views: viewsNum,
+                        published: published ? published.slice(0, 10) : ''
+                    };
+                }).filter(v => v.id);
+
+                // Inspect up to 6 recent videos in parallel to aggregate channel categories & top SEO video tags
+                const inspectList = recentVideos.slice(0, 6);
+                const settled = await Promise.allSettled(inspectList.map(v => extractYouTubeVideoHtmlMeta(v.id)));
+                settled.forEach((res, idx) => {
+                    if (res.status !== 'fulfilled' || !res.value) return;
+                    const info = res.value;
+                    if (info.category) categoriesSet.add(info.category);
+                    if (recentVideos[idx]) {
+                        recentVideos[idx].duration = info.duration_string || '';
+                        recentVideos[idx].tagCount = info.keywords.length;
+                    }
+                    for (const kw of info.keywords) {
+                        const clean = String(kw || '').trim();
+                        if (!clean) continue;
+                        const low = clean.toLowerCase();
+                        const prev = tagFreq.get(low);
+                        if (prev) prev.count += 1;
+                        else tagFreq.set(low, { label: clean, count: 1 });
+                    }
+                });
+            }
+        } catch (e) {}
+    }
+
+    const recentVideoTags = Array.from(tagFreq.values())
+        .sort((a, b) => b.count - a.count)
+        .map(x => x.label)
+        .slice(0, 30);
+    const categories = Array.from(categoriesSet);
+
+    const effectiveChannelTags = studioChannelTags.length > 0
+        ? studioChannelTags
+        : dedupeStringsPreserveOrder([
+            ...categories,
+            title,
+            handle ? handle.replace(/^@/, '') : '',
+            ...recentVideoTags.slice(0, 8)
+        ]);
+
+    const metadata = {
+        is_channel: true,
+        title,
+        channel: title,
+        handle,
+        channel_id: channelId,
+        channel_url: canonicalUrl,
+        avatar,
+        description: description || 'No channel description provided.',
+        subscriber_count: subscriberCount,
+        view_count: numericViews,
+        view_count_text: viewCountText,
+        video_count_text: videoCountText,
+        joined_date: joinedDate,
+        country,
+        links,
+        categories,
+        has_studio_channel_tags: studioChannelTags.length > 0,
+        channel_tags: effectiveChannelTags,
+        video_tags: recentVideoTags,
+        recent_videos: recentVideos,
+        duration_string: ''
+    };
+
+    setBoundedCache(ytChannelMetaCache, cacheKey, { metadata, expires: Date.now() + 5 * 60 * 1000 }, 40);
+    if (handle) {
+        setBoundedCache(ytChannelMetaCache, handle.toLowerCase(), { metadata, expires: Date.now() + 5 * 60 * 1000 }, 40);
+    }
+    return metadata;
 }
 
 function checkImageExistsHead(imgUrl) {
@@ -2035,86 +2438,126 @@ const server = http.createServer((req, res) => {
         return;
     }
 
-    // API Full Metadata & Tags Fetching Endpoint
+    // API Full Metadata & Tags Fetching Endpoint (Videos + YouTube Channels by URL, @handle, or Name)
     if (pathname === '/api/fetch-metadata' && req.method === 'POST') {
-        readJsonBody(req).then(({ url }) => {
-            if (!url) {
+        readJsonBody(req).then(async ({ url }) => {
+            if (!url || !String(url).trim()) {
                 res.writeHead(400, { 'Content-Type': 'application/json' });
-                return res.end(JSON.stringify({ error: 'URL required' }));
+                return res.end(JSON.stringify({ error: 'URL or YouTuber name required' }));
             }
 
-                console.log(`[Server Fetching Full Metadata & Tags]: ${url}`);
-                const isYouTube = url.toLowerCase().includes('youtube.com') || url.toLowerCase().includes('youtu.be');
-                const cleanUrl = url.replace(/"/g, '\\"');
-                const cmd = `${getBaseYtdlpCmd(url)} --ignore-no-formats-error -j --no-warnings "${cleanUrl}"`;
+            const rawInput = String(url).trim();
+            const target = classifyMetadataTarget(rawInput);
 
-                exec(cmd, { maxBuffer: 1024 * 1024 * 10, windowsHide: true, timeout: 55000 }, (error, stdout, stderr) => {
-                    if (error || !stdout || !stdout.trim()) {
-                        const errDetail = (stderr || error?.message || 'No metadata returned').trim();
-                        if (cmd.includes('--cookies') && /not a bot|Sign in to confirm|cookies are no longer valid/i.test(errDetail)) {
-                            cookiesRejectedByYouTube = true;
-                        }
-                        console.error(`[Server Metadata Fetch Error]: ${errDetail}`);
-                        if (isYouTube) {
-                            console.log(`[Server Metadata Fallback]: Querying public oEmbed for ${url}`);
-                            const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
-                            return fetchWithRedirects(oembedUrl)
-                                .then(resp => {
-                                    let title = '';
-                                    let author = '';
-                                    if (resp.statusCode === 200 && resp.body) {
-                                        try {
-                                            const parsed = JSON.parse(resp.body);
-                                            title = parsed.title || '';
-                                            author = parsed.author_name || '';
-                                        } catch (e) {}
-                                    }
-                                    const metadata = {
-                                        title: title || 'YouTube Video',
-                                        description: `YouTube video by ${author || 'creator'}.`,
-                                        video_tags: [],
-                                        channel_tags: author ? [author] : [],
-                                        channel: author || 'YouTube',
-                                        view_count: null,
-                                        duration_string: ''
-                                    };
-                                    res.writeHead(200, { 'Content-Type': 'application/json' });
-                                    res.end(JSON.stringify({ success: true, metadata, fallback: true }));
-                                })
-                                .catch(() => {
-                                    res.writeHead(200, { 'Content-Type': 'application/json' });
-                                    res.end(JSON.stringify({ success: false, error: errDetail }));
-                                });
-                        }
-                        res.writeHead(200, { 'Content-Type': 'application/json' });
-                        return res.end(JSON.stringify({ success: false, error: errDetail }));
-                    }
-                    try {
-                        const info = JSON.parse(stdout.trim().split('\n')[0]);
-                        const channelTags = [];
-                        if (info.categories && Array.isArray(info.categories)) {
-                            channelTags.push(...info.categories);
-                        }
-                        if (info.uploader) channelTags.push(info.uploader);
-                        if (info.channel && info.channel !== info.uploader) channelTags.push(info.channel);
+            // 1. YouTube Channel lookup (channel URL, @handle, or plain YouTuber name)
+            if (target.kind === 'channel') {
+                console.log(`[Server Fetching YouTube Channel Metadata]: ${rawInput}`);
+                try {
+                    const metadata = await fetchYouTubeChannelMetadata(target);
+                    console.log(`[Server Channel Metadata Fetched]: "${metadata.title}" (${metadata.handle || metadata.channel_id}) — ${metadata.channel_tags.length} channel tags, ${metadata.video_tags.length} recent upload tags, ${metadata.recent_videos.length} videos`);
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: true, metadata }));
+                } catch (chErr) {
+                    console.error(`[Server Channel Metadata Error]: ${chErr.message}`);
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: false, error: chErr.message || 'Could not load YouTube channel metadata.' }));
+                }
+            }
 
-                        const metadata = {
-                            title: info.title || '',
-                            description: info.description || 'No description provided.',
-                            video_tags: info.tags || [],
-                            channel_tags: Array.from(new Set(channelTags)).filter(Boolean),
-                            channel: info.uploader || info.channel || '',
-                            view_count: info.view_count || null,
-                            duration_string: info.duration_string || ''
-                        };
-                        console.log(`[Server Metadata Fetched]: "${metadata.title}" (${metadata.video_tags.length} video tags, ${metadata.channel_tags.length} channel tags)`);
-                        res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ success: true, metadata }));
-                    } catch (e) {
-                        res.writeHead(200, { 'Content-Type': 'application/json' });
-                        res.end(JSON.stringify({ success: false, error: 'Failed to parse video JSON' }));
+            // 2. Video Metadata lookup (YouTube, Twitch, Kick, etc.)
+            const videoUrl = target.url || rawInput;
+            console.log(`[Server Fetching Full Metadata & Tags]: ${videoUrl}`);
+            const isYouTube = videoUrl.toLowerCase().includes('youtube.com') || videoUrl.toLowerCase().includes('youtu.be');
+            const cleanUrl = videoUrl.replace(/"/g, '\\"');
+            const cmd = `${getBaseYtdlpCmd(videoUrl)} --no-playlist --ignore-no-formats-error -j --no-warnings "${cleanUrl}"`;
+
+            exec(cmd, { maxBuffer: 1024 * 1024 * 10, windowsHide: true, timeout: 45000 }, async (error, stdout, stderr) => {
+                if (error || !stdout || !stdout.trim()) {
+                    const errDetail = (stderr || error?.message || 'No metadata returned').trim();
+                    if (cmd.includes('--cookies') && /not a bot|Sign in to confirm|cookies are no longer valid/i.test(errDetail)) {
+                        cookiesRejectedByYouTube = true;
                     }
-                });
+                    console.error(`[Server Metadata Fetch Error]: ${errDetail}`);
+                    if (isYouTube) {
+                        // First try direct YouTube watch-page HTML (still recovers full video tags & description even if yt-dlp hits a cloud bot gate!)
+                        try {
+                            const htmlMeta = await extractYouTubeVideoHtmlMeta(videoUrl);
+                            if (htmlMeta && htmlMeta.title) {
+                                const cTags = dedupeStringsPreserveOrder([htmlMeta.category, htmlMeta.channel]);
+                                const metadata = {
+                                    title: htmlMeta.title,
+                                    description: htmlMeta.description || 'No description provided.',
+                                    video_tags: htmlMeta.keywords || [],
+                                    channel_tags: cTags,
+                                    channel: htmlMeta.channel || 'YouTube',
+                                    view_count: htmlMeta.view_count,
+                                    duration_string: htmlMeta.duration_string || ''
+                                };
+                                console.log(`[Server Metadata HTML Fallback]: "${metadata.title}" (${metadata.video_tags.length} video tags)`);
+                                res.writeHead(200, { 'Content-Type': 'application/json' });
+                                return res.end(JSON.stringify({ success: true, metadata }));
+                            }
+                        } catch (e) {}
+
+                        console.log(`[Server Metadata Fallback]: Querying public oEmbed for ${videoUrl}`);
+                        const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`;
+                        return fetchWithRedirects(oembedUrl)
+                            .then(resp => {
+                                let title = '';
+                                let author = '';
+                                if (resp.statusCode === 200 && resp.body) {
+                                    try {
+                                        const parsed = JSON.parse(resp.body);
+                                        title = parsed.title || '';
+                                        author = parsed.author_name || '';
+                                    } catch (e) {}
+                                }
+                                const metadata = {
+                                    title: title || 'YouTube Video',
+                                    description: `YouTube video by ${author || 'creator'}.`,
+                                    video_tags: [],
+                                    channel_tags: author ? [author] : [],
+                                    channel: author || 'YouTube',
+                                    view_count: null,
+                                    duration_string: ''
+                                };
+                                res.writeHead(200, { 'Content-Type': 'application/json' });
+                                res.end(JSON.stringify({ success: true, metadata, fallback: true }));
+                            })
+                            .catch(() => {
+                                res.writeHead(200, { 'Content-Type': 'application/json' });
+                                res.end(JSON.stringify({ success: false, error: errDetail }));
+                            });
+                    }
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    return res.end(JSON.stringify({ success: false, error: errDetail }));
+                }
+                try {
+                    const info = JSON.parse(stdout.trim().split('\n')[0]);
+                    const channelTags = [];
+                    if (info.categories && Array.isArray(info.categories)) {
+                        channelTags.push(...info.categories);
+                    }
+                    if (info.uploader) channelTags.push(info.uploader);
+                    if (info.channel && info.channel !== info.uploader) channelTags.push(info.channel);
+
+                    const metadata = {
+                        title: info.title || '',
+                        description: info.description || 'No description provided.',
+                        video_tags: info.tags || [],
+                        channel_tags: Array.from(new Set(channelTags)).filter(Boolean),
+                        channel: info.uploader || info.channel || '',
+                        view_count: info.view_count || null,
+                        duration_string: info.duration_string || ''
+                    };
+                    console.log(`[Server Metadata Fetched]: "${metadata.title}" (${metadata.video_tags.length} video tags, ${metadata.channel_tags.length} channel tags)`);
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ success: true, metadata }));
+                } catch (e) {
+                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ success: false, error: 'Failed to parse video JSON' }));
+                }
+            });
         }).catch(err => {
             if (!res.headersSent) {
                 res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });

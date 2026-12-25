@@ -687,10 +687,36 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
-    window.fetchFullMetadataForUrl = async function(url) {
-        if (!url || !/^https?:\/\//i.test(url)) return;
+    let metadataRequestSeq = 0;
 
-        // ONLY fetch & display Video Tags & Metadata card when explicitly on the Tags tab!
+    function isLikelyChannelTarget(rawInput) {
+        const val = String(rawInput || '').trim();
+        if (!val) return false;
+        if (extractYtId(val)) return false;
+        const low = val.toLowerCase();
+        if (low.includes('twitch.tv') || low.includes('kick.com') || low.includes('tiktok.com')) return false;
+        if (/(?:youtube\.com\/(?:@|channel\/|c\/|user\/))/i.test(val)) return true;
+        if (/^https?:\/\//i.test(val)) {
+            if (low.includes('youtube.com/') && !/\/(?:watch|shorts|live|embed|playlist|results)\b/i.test(val)) return true;
+            return false;
+        }
+        return val.length >= 2;
+    }
+
+    window.lookupTagsInputNow = function() {
+        const inputVal = document.getElementById('tags-url')?.value.trim();
+        if (!inputVal) {
+            logToConsole('[Metadata] Type a YouTuber name / @handle or paste a video/channel link first.', 'error');
+            return;
+        }
+        window.fetchFullMetadataForUrl(inputVal, { explicit: true });
+    };
+
+    window.fetchFullMetadataForUrl = async function(rawInput, { explicit = false } = {}) {
+        const input = String(rawInput || '').trim();
+        if (!input) return;
+
+        // ONLY fetch & display Tags & Metadata card when explicitly on the Tags tab!
         const activeTab = document.querySelector('.nav-tab.active')?.dataset.tab;
         if (activeTab !== 'tab-yt-tags') {
             const card = document.getElementById('extracted-results-card');
@@ -698,28 +724,54 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        // ONLY fetch & display Video Tags & Metadata card for YouTube URLs!
-        const isYouTube = url.toLowerCase().includes('youtube.com') || url.toLowerCase().includes('youtu.be');
-        if (!isYouTube) {
-            const card = document.getElementById('extracted-results-card');
-            if (card) card.classList.add('hidden');
-            return;
+        const analysisMode = document.querySelector('input[name="analysis-mode"]:checked')?.value || 'tags';
+        const isHttpUrl = /^https?:\/\//i.test(input);
+        const isYouTubeUrl = input.toLowerCase().includes('youtube.com') || input.toLowerCase().includes('youtu.be');
+        const isChannelInput = isLikelyChannelTarget(input);
+
+        // When auto-fetching on typing, skip non-YouTube URLs (Twitch/Kick clips) or transcript-only plain text
+        if (!explicit) {
+            if (isHttpUrl && !isYouTubeUrl) {
+                const card = document.getElementById('extracted-results-card');
+                if (card) card.classList.add('hidden');
+                return;
+            }
+            if (!isHttpUrl && (analysisMode !== 'tags' || input.length < 2)) {
+                return;
+            }
+        }
+
+        const reqId = ++metadataRequestSeq;
+        if (explicit || isChannelInput) {
+            logToConsole(`[Metadata] Looking up ${isChannelInput ? 'YouTube channel info & tags' : 'video tags & metadata'} for "${input}"...`, 'system');
         }
 
         try {
             const res = await fetch('/api/fetch-metadata', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ url })
+                body: JSON.stringify({ url: input })
             });
             const data = await res.json();
+            if (reqId !== metadataRequestSeq) return; // Ignore stale response from older typing
+
             if (data.success && data.metadata) {
                 renderExtractedMetadataResult(data);
-                const vCount = data.metadata.video_tags?.length || 0;
-                const cCount = data.metadata.channel_tags?.length || 0;
-                logToConsole(`[Metadata] Extracted ${vCount} video tags & ${cCount} channel tags from ${data.metadata.channel || 'YouTube'}.`, 'success');
+                const m = data.metadata;
+                const vCount = m.video_tags?.length || 0;
+                const cCount = m.channel_tags?.length || 0;
+                if (m.is_channel) {
+                    logToConsole(`[Channel] Loaded "${m.title}" (${m.handle || m.channel_id}) — ${m.subscriber_count || 'YouTube'} · ${cCount} channel tags & ${vCount} recent upload tags.`, 'success');
+                } else {
+                    logToConsole(`[Metadata] Extracted ${vCount} video tags & ${cCount} channel tags from ${m.channel || 'YouTube'}.`, 'success');
+                }
+            } else if (explicit) {
+                logToConsole(`[Error] ${data?.error || 'Could not load metadata for that input.'}`, 'error');
             }
         } catch (e) {
+            if (reqId === metadataRequestSeq && explicit) {
+                logToConsole('[Error] Failed to connect to metadata service.', 'error');
+            }
             console.error('Metadata fetch error:', e);
         }
     };
@@ -741,24 +793,39 @@ document.addEventListener('DOMContentLoaded', () => {
         if (urlElem) {
             const handleUrlChange = () => {
                 const url = urlElem.value.trim();
-                if (!url || !/^https?:\/\//i.test(url)) return;
-                
+                const isTagsField = pair.urlId === 'tags-url';
+                const isUrlLike = /^https?:\/\//i.test(url);
+                if (!url) return;
+                if (!isUrlLike && !isTagsField) return;
+                if (isTagsField && !isUrlLike && url.length < 2) return;
+
                 clearTimeout(fetchDebounceTimers[pair.urlId]);
+                const delayMs = (isTagsField && !isUrlLike) ? 900 : 600;
                 fetchDebounceTimers[pair.urlId] = setTimeout(() => {
-                    if (titleElem && (!titleElem.value.trim() || titleElem.dataset.autoFetched === 'true')) {
+                    if (titleElem && isUrlLike && (!titleElem.value.trim() || titleElem.dataset.autoFetched === 'true')) {
                         titleElem.dataset.autoFetched = 'true';
                         fetchTitleForField(pair.urlId, pair.titleId, pair.statusId, true);
                     }
-                    if (pair.urlId === 'tags-url') {
+                    if (isTagsField) {
                         window.fetchFullMetadataForUrl(url);
                     }
-                    if (pair.urlId === 'thumb-url' && typeof window.resetThumbnailToDefaultCover === 'function') {
+                    if (pair.urlId === 'thumb-url' && isUrlLike && typeof window.resetThumbnailToDefaultCover === 'function') {
                         window.resetThumbnailToDefaultCover();
                     }
-                }, 600);
+                }, delayMs);
             };
 
             urlElem.addEventListener('input', handleUrlChange);
+            if (pair.urlId === 'tags-url') {
+                urlElem.addEventListener('keydown', (ev) => {
+                    if (ev.key === 'Enter') {
+                        ev.preventDefault();
+                        clearTimeout(fetchDebounceTimers[pair.urlId]);
+                        const val = urlElem.value.trim();
+                        if (val) window.fetchFullMetadataForUrl(val, { explicit: true });
+                    }
+                });
+            }
             // NOTE: do NOT add 'change' listener — pasteClipboard fires both 'input' and 'change'
             // which would trigger the debounce twice and log metadata twice
         }
@@ -3090,32 +3157,20 @@ document.addEventListener('DOMContentLoaded', () => {
                 const textBox = document.getElementById('results-text-box');
 
                 if (!tagsUrl) {
-                    logToConsole('[Error] Please enter a valid YouTube video URL first.', 'error');
+                    logToConsole('[Error] Please enter a YouTube channel name / @handle or a video link first.', 'error');
                     resetExecutionState();
                     return;
                 }
 
                 if (mode === 'tags') {
-                    logToConsole('[Metadata] Extracting video tags, stats & description...', 'system');
-                    try {
-                        const res = await fetch('/api/fetch-metadata', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ url: tagsUrl })
-                        });
-                        const data = await res.json();
-                        if (data.success && data.metadata) {
-                            renderExtractedMetadataResult(data);
-                            const vCount = data.metadata.video_tags?.length || 0;
-                            const cCount = data.metadata.channel_tags?.length || 0;
-                            logToConsole(`[Success] Extracted ${vCount} video tags & ${cCount} channel categories!`, 'success');
-                        } else {
-                            logToConsole(`[Error] ${data?.error || 'Could not fetch video metadata tags.'}`, 'error');
-                        }
-                    } catch (e) {
-                        logToConsole('[Error] Failed to connect to metadata service.', 'error');
-                    }
+                    await window.fetchFullMetadataForUrl(tagsUrl, { explicit: true });
                 } else if (mode === 'transcript') {
+                    if (isLikelyChannelTarget(tagsUrl)) {
+                        logToConsole('[Info] That is a YouTube channel — loading their latest uploads so you can click any video to transcribe!', 'system');
+                        await window.fetchFullMetadataForUrl(tagsUrl, { explicit: true });
+                        resetExecutionState();
+                        return;
+                    }
                     const startVal = (document.getElementById('transcript-start')?.value || '').trim();
                     const endVal = (document.getElementById('transcript-end')?.value || '').trim();
                     const isFull = endVal.toLowerCase() === 'full';
@@ -3177,6 +3232,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
                                                 const videoBlock = document.getElementById('results-video-tags-block');
                                                 const channelBlock = document.getElementById('results-channel-tags-block');
+                                                const channelProfile = document.getElementById('results-channel-profile');
+                                                const channelTagsNote = document.getElementById('results-channel-tags-note');
+                                                const recentVideosBlock = document.getElementById('results-recent-videos-block');
                                                 const metaPills = document.getElementById('results-meta-pills');
                                                 const bodyHeaderTitle = document.getElementById('results-body-header-title');
                                                 const noticeBanner = document.getElementById('results-notice-banner');
@@ -3186,6 +3244,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
                                                 if (videoBlock) videoBlock.style.display = 'none';
                                                 if (channelBlock) channelBlock.style.display = 'none';
+                                                if (channelProfile) channelProfile.classList.add('hidden');
+                                                if (channelTagsNote) channelTagsNote.classList.add('hidden');
+                                                if (recentVideosBlock) recentVideosBlock.classList.add('hidden');
                                                 if (metaPills) {
                                                     const pills = [];
                                                     if (plat) {
@@ -3421,54 +3482,201 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    let lastChannelMetadata = null;
+
+    window.loadChannelVideoIntoAnalyzer = function(videoUrl, targetMode = 'tags') {
+        const tagsInput = document.getElementById('tags-url');
+        if (!tagsInput || !videoUrl) return;
+        tagsInput.value = videoUrl;
+        embedVideoPlayer(videoUrl, 'auto');
+        updateTranscriptPlatformUI();
+        updateGeneratedCommand();
+        if (targetMode === 'transcript') {
+            selectAnalysisMode('transcript');
+            logToConsole(`[Channel] Loaded video into AI Speech Transcript — click "Generate AI Transcript" to transcribe!`, 'info');
+        } else {
+            selectAnalysisMode('tags');
+            window.fetchFullMetadataForUrl(videoUrl, { explicit: true });
+        }
+    };
+
     function renderExtractedMetadataResult(data) {
         const meta = data?.metadata || {};
-        const { video_tags = [], channel_tags = [], description = '', channel = '', title = '', view_count = null, duration_string = '' } = meta;
+        const {
+            is_channel = false,
+            video_tags = [],
+            channel_tags = [],
+            description = '',
+            channel = '',
+            title = '',
+            handle = '',
+            channel_id = '',
+            channel_url = '',
+            avatar = '',
+            subscriber_count = '',
+            view_count = null,
+            view_count_text = '',
+            video_count_text = '',
+            joined_date = '',
+            country = '',
+            links = [],
+            categories = [],
+            has_studio_channel_tags = true,
+            recent_videos = [],
+            duration_string = ''
+        } = meta;
+
         const resultsCard = document.getElementById('extracted-results-card') || extractedMetaCard;
         const resultsTitle = document.getElementById('results-card-title');
         const resultsIcon = document.getElementById('results-card-icon');
+        const channelProfile = document.getElementById('results-channel-profile');
         const metaPills = document.getElementById('results-meta-pills');
         const videoBlock = document.getElementById('results-video-tags-block');
         const channelBlock = document.getElementById('results-channel-tags-block');
+        const videoTagsTitle = document.getElementById('results-video-tags-title');
+        const channelTagsTitle = document.getElementById('results-channel-tags-title');
+        const channelTagsNote = document.getElementById('results-channel-tags-note');
         const videoTagsCloud = document.getElementById('results-video-tags-cloud') || tagsCloudContainer;
         const channelTagsCloud = document.getElementById('results-channel-tags-cloud');
         const bodyHeaderTitle = document.getElementById('results-body-header-title');
         const noticeBanner = document.getElementById('results-notice-banner');
         const searchRow = document.getElementById('transcript-search-row');
         const speakersBar = document.getElementById('transcript-speakers-bar');
+        const recentVideosBlock = document.getElementById('results-recent-videos-block');
+        const recentVideosList = document.getElementById('results-recent-videos-list');
         const textBox = document.getElementById('results-text-box') || descriptionBoxContainer;
 
-        lastResultsMode = 'metadata';
+        lastResultsMode = is_channel ? 'channel' : 'metadata';
         lastResultsTitle = title || 'video';
+        lastChannelMetadata = is_channel ? meta : null;
         rawTranscriptData = description || '';
 
-        if (resultsTitle) resultsTitle.textContent = title || 'Extracted Video Tags & Metadata';
-        if (resultsIcon) resultsIcon.className = 'fa-solid fa-tags results-icon';
+        if (resultsTitle) resultsTitle.textContent = title || (is_channel ? 'YouTube Channel Info & Tags' : 'Extracted Video Tags & Metadata');
+        if (resultsIcon) resultsIcon.className = is_channel ? 'fa-brands fa-youtube results-icon yt-channel-icon' : 'fa-solid fa-tags results-icon';
         if (videoBlock) videoBlock.style.display = 'flex';
         if (channelBlock) channelBlock.style.display = 'flex';
         if (searchRow) searchRow.classList.add('hidden');
         if (speakersBar) speakersBar.classList.add('hidden');
         if (noticeBanner) noticeBanner.classList.add('hidden');
-        if (bodyHeaderTitle) bodyHeaderTitle.innerHTML = '<i class="fa-solid fa-align-left"></i> Video Description';
 
-        if (metaPills) {
-            const pills = [];
-            if (channel) pills.push(`<span class="meta-stat-pill"><i class="fa-solid fa-tv"></i> ${escapeHtml(channel)}</span>`);
-            if (duration_string) pills.push(`<span class="meta-stat-pill"><i class="fa-regular fa-clock"></i> ${escapeHtml(duration_string)}</span>`);
-            const vStr = formatCompactViews(view_count);
-            if (vStr) pills.push(`<span class="meta-stat-pill"><i class="fa-regular fa-eye"></i> ${escapeHtml(vStr)}</span>`);
-            pills.push(`<span class="meta-stat-pill"><i class="fa-solid fa-hashtag"></i> ${video_tags.length} tags</span>`);
-            if (data.fallback) pills.push(`<span class="meta-stat-pill warn"><i class="fa-solid fa-triangle-exclamation"></i> Basic fallback (full tags timed out)</span>`);
-            metaPills.innerHTML = pills.join('');
-            metaPills.classList.toggle('hidden', pills.length === 0);
+        if (is_channel) {
+            if (channelProfile) {
+                const linksHtml = Array.isArray(links) && links.length > 0
+                    ? `<div class="channel-links-row">${links.map(l => `<a class="channel-link-chip" href="${escapeHtml(l.url)}" target="_blank" rel="noopener"><i class="fa-solid fa-link"></i> ${escapeHtml(l.title)}</a>`).join('')}</div>`
+                    : '';
+                channelProfile.innerHTML = `
+                    <div class="channel-profile-main">
+                        ${avatar ? `<img class="channel-profile-avatar" src="${escapeHtml(avatar)}" alt="${escapeHtml(title)}" referrerpolicy="no-referrer">` : `<div class="channel-profile-avatar placeholder"><i class="fa-brands fa-youtube"></i></div>`}
+                        <div class="channel-profile-text">
+                            <div class="channel-profile-name-row">
+                                <strong class="channel-profile-name">${escapeHtml(title)}</strong>
+                                ${handle ? `<span class="channel-handle-badge">${escapeHtml(handle)}</span>` : ''}
+                                ${channel_url ? `<a class="channel-open-link" href="${escapeHtml(channel_url)}" target="_blank" rel="noopener" title="Open Channel on YouTube"><i class="fa-solid fa-arrow-up-right-from-square"></i> YouTube</a>` : ''}
+                            </div>
+                            ${linksHtml}
+                        </div>
+                    </div>
+                `;
+                channelProfile.classList.remove('hidden');
+            }
+
+            if (channelTagsTitle) channelTagsTitle.innerHTML = '<i class="fa-solid fa-layer-group"></i> Channel Tags & Keywords';
+            if (videoTagsTitle) videoTagsTitle.innerHTML = '<i class="fa-solid fa-tag"></i> Top Video Tags (From Latest Uploads)';
+            if (bodyHeaderTitle) bodyHeaderTitle.innerHTML = '<i class="fa-solid fa-circle-info"></i> Channel About & Description';
+
+            if (channelTagsNote) {
+                if (!has_studio_channel_tags) {
+                    channelTagsNote.innerHTML = '<i class="fa-solid fa-circle-info"></i> Creator left YouTube Studio channel keywords blank — showing detected categories &amp; top recurring tags.';
+                    channelTagsNote.classList.remove('hidden');
+                } else {
+                    channelTagsNote.classList.add('hidden');
+                }
+            }
+
+            if (metaPills) {
+                const pills = [];
+                if (subscriber_count) pills.push(`<span class="meta-stat-pill"><i class="fa-solid fa-users"></i> ${escapeHtml(subscriber_count)}</span>`);
+                if (view_count_text) pills.push(`<span class="meta-stat-pill"><i class="fa-regular fa-eye"></i> ${escapeHtml(view_count_text)}</span>`);
+                if (video_count_text) pills.push(`<span class="meta-stat-pill"><i class="fa-solid fa-film"></i> ${escapeHtml(video_count_text)}</span>`);
+                if (country) pills.push(`<span class="meta-stat-pill"><i class="fa-solid fa-earth-americas"></i> ${escapeHtml(country)}</span>`);
+                if (joined_date) pills.push(`<span class="meta-stat-pill"><i class="fa-regular fa-calendar"></i> ${escapeHtml(joined_date)}</span>`);
+                if (Array.isArray(categories) && categories.length > 0) {
+                    pills.push(`<span class="meta-stat-pill"><i class="fa-solid fa-shapes"></i> ${escapeHtml(categories.join(', '))}</span>`);
+                }
+                if (channel_id) {
+                    pills.push(`<span class="meta-stat-pill clickable" id="pill-copy-channel-id" title="Click to copy YouTube Channel ID"><i class="fa-solid fa-fingerprint"></i> ${escapeHtml(channel_id)}</span>`);
+                }
+                metaPills.innerHTML = pills.join('');
+                metaPills.classList.toggle('hidden', pills.length === 0);
+                const idPill = document.getElementById('pill-copy-channel-id');
+                if (idPill && channel_id) {
+                    idPill.onclick = () => {
+                        if (navigator.clipboard) navigator.clipboard.writeText(channel_id);
+                        logToConsole(`[Clipboard] Copied Channel ID: ${channel_id}`, 'info');
+                    };
+                }
+            }
+
+            renderMetadataTagPills(channelTagsCloud, channel_tags, 'No channel tags found');
+            renderMetadataTagPills(videoTagsCloud, video_tags, 'No public tags set on recent uploads');
+
+            if (recentVideosBlock && recentVideosList) {
+                if (Array.isArray(recent_videos) && recent_videos.length > 0) {
+                    recentVideosList.innerHTML = '';
+                    recent_videos.forEach(v => {
+                        const item = document.createElement('div');
+                        item.className = 'channel-recent-video-row';
+                        const viewsStr = v.views ? formatCompactViews(v.views) : '';
+                        const subBits = [viewsStr, v.duration, v.published, typeof v.tagCount === 'number' ? `${v.tagCount} tags` : ''].filter(Boolean).join(' · ');
+                        item.innerHTML = `
+                            <img class="channel-recent-thumb" src="${escapeHtml(v.thumbnail)}" alt="${escapeHtml(v.title)}" loading="lazy" referrerpolicy="no-referrer">
+                            <div class="channel-recent-info">
+                                <div class="channel-recent-title">${escapeHtml(v.title)}</div>
+                                <div class="channel-recent-meta">${escapeHtml(subBits)}</div>
+                            </div>
+                            <div class="channel-recent-actions">
+                                <button type="button" class="btn-recent-action" title="Extract this video's tags"><i class="fa-solid fa-tags"></i> Tags</button>
+                                <button type="button" class="btn-recent-action ai-btn" title="Load this video into AI Speech Transcript"><i class="fa-solid fa-brain"></i> AI</button>
+                            </div>
+                        `;
+                        const [tagsBtn, aiBtn] = item.querySelectorAll('.btn-recent-action');
+                        item.onclick = () => window.loadChannelVideoIntoAnalyzer(v.url, 'tags');
+                        if (tagsBtn) tagsBtn.onclick = (ev) => { ev.stopPropagation(); window.loadChannelVideoIntoAnalyzer(v.url, 'tags'); };
+                        if (aiBtn) aiBtn.onclick = (ev) => { ev.stopPropagation(); window.loadChannelVideoIntoAnalyzer(v.url, 'transcript'); };
+                        recentVideosList.appendChild(item);
+                    });
+                    recentVideosBlock.classList.remove('hidden');
+                } else {
+                    recentVideosBlock.classList.add('hidden');
+                }
+            }
+        } else {
+            if (channelProfile) channelProfile.classList.add('hidden');
+            if (channelTagsNote) channelTagsNote.classList.add('hidden');
+            if (recentVideosBlock) recentVideosBlock.classList.add('hidden');
+            if (videoTagsTitle) videoTagsTitle.innerHTML = '<i class="fa-solid fa-tag"></i> Video Tags';
+            if (channelTagsTitle) channelTagsTitle.innerHTML = '<i class="fa-solid fa-layer-group"></i> Channel Tags & Categories';
+            if (bodyHeaderTitle) bodyHeaderTitle.innerHTML = '<i class="fa-solid fa-align-left"></i> Video Description';
+
+            if (metaPills) {
+                const pills = [];
+                if (channel) pills.push(`<span class="meta-stat-pill"><i class="fa-solid fa-tv"></i> ${escapeHtml(channel)}</span>`);
+                if (duration_string) pills.push(`<span class="meta-stat-pill"><i class="fa-regular fa-clock"></i> ${escapeHtml(duration_string)}</span>`);
+                const vStr = formatCompactViews(view_count);
+                if (vStr) pills.push(`<span class="meta-stat-pill"><i class="fa-regular fa-eye"></i> ${escapeHtml(vStr)}</span>`);
+                pills.push(`<span class="meta-stat-pill"><i class="fa-solid fa-hashtag"></i> ${video_tags.length} tags</span>`);
+                if (data.fallback) pills.push(`<span class="meta-stat-pill warn"><i class="fa-solid fa-triangle-exclamation"></i> Basic fallback (full tags timed out)</span>`);
+                metaPills.innerHTML = pills.join('');
+                metaPills.classList.toggle('hidden', pills.length === 0);
+            }
+
+            renderMetadataTagPills(videoTagsCloud, video_tags, data.fallback ? 'Tags unavailable in oEmbed fallback' : 'No public tags set on this video');
+            renderMetadataTagPills(channelTagsCloud, channel_tags.length > 0 ? channel_tags : (channel ? [channel] : []), 'No channel categories');
         }
-
-        renderMetadataTagPills(videoTagsCloud, video_tags, data.fallback ? 'Tags unavailable in oEmbed fallback' : 'No public tags set on this video');
-        renderMetadataTagPills(channelTagsCloud, channel_tags.length > 0 ? channel_tags : (channel ? [channel] : []), 'No channel categories');
 
         if (textBox) {
             textBox.classList.remove('transcript-interactive-container');
-            textBox.textContent = description || 'No description provided.';
+            textBox.textContent = description || (is_channel ? 'No channel description provided.' : 'No description provided.');
         }
         if (resultsCard) resultsCard.classList.remove('hidden');
     }
@@ -3770,6 +3978,14 @@ document.addEventListener('DOMContentLoaded', () => {
             if (lastResultsMode === 'transcript') {
                 textToCopy = rawTranscriptData || document.getElementById('results-text-box')?.innerText || '';
                 logToConsole('[Clipboard] Copied Full Transcript to clipboard!', 'success');
+            } else if (lastResultsMode === 'channel' && lastChannelMetadata) {
+                const m = lastChannelMetadata;
+                const vTags = Array.from(document.querySelectorAll('#results-video-tags-cloud .tag-pill')).map(p => p.textContent).join(', ');
+                const cTags = Array.from(document.querySelectorAll('#results-channel-tags-cloud .tag-pill')).map(p => p.textContent).join(', ');
+                const statsLine = [m.subscriber_count, m.view_count_text, m.video_count_text, m.country, m.joined_date].filter(Boolean).join(' | ');
+                const linksText = (m.links || []).map(l => `${l.title}: ${l.url}`).join('\n');
+                textToCopy = `CHANNEL: ${m.title}${m.handle ? ` (${m.handle})` : ''}\nURL: ${m.channel_url || ''}\nCHANNEL ID: ${m.channel_id || ''}\nSTATS: ${statsLine}\n\nCHANNEL TAGS:\n${cTags || 'None'}\n\nTOP RECENT UPLOAD TAGS:\n${vTags || 'None'}\n\nDESCRIPTION:\n${rawTranscriptData || ''}${linksText ? `\n\nLINKS:\n${linksText}` : ''}`;
+                logToConsole('[Clipboard] Copied Full Channel Info & Tags to clipboard!', 'success');
             } else {
                 const vTags = Array.from(document.querySelectorAll('#results-video-tags-cloud .tag-pill')).map(p => p.textContent).join(', ');
                 const cTags = Array.from(document.querySelectorAll('#results-channel-tags-cloud .tag-pill')).map(p => p.textContent).join(', ');
@@ -3800,6 +4016,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (lastResultsMode === 'transcript') {
             content = descOrSub;
             filename = `${safeName}_transcript.txt`;
+        } else if (lastResultsMode === 'channel' && lastChannelMetadata) {
+            const m = lastChannelMetadata;
+            const statsLine = [m.subscriber_count, m.view_count_text, m.video_count_text, m.country, m.joined_date].filter(Boolean).join(' | ');
+            const linksText = (m.links || []).map(l => `${l.title}: ${l.url}`).join('\n');
+            content = `=== YOUTUBE CHANNEL ===\n${m.title}${m.handle ? ` (${m.handle})` : ''}\nURL: ${m.channel_url || ''}\nChannel ID: ${m.channel_id || ''}\nStats: ${statsLine}\n\n=== CHANNEL TAGS ===\n${cTags || 'None'}\n\n=== TOP RECENT UPLOAD TAGS ===\n${vTags || 'None'}\n\n=== CHANNEL DESCRIPTION ===\n${descOrSub}${linksText ? `\n\n=== CHANNEL LINKS ===\n${linksText}` : ''}`;
+            filename = `${safeName}_channel_tags.txt`;
         } else {
             content = `=== TITLE ===\n${lastResultsTitle}\n\n=== VIDEO TAGS ===\n${vTags || 'None'}\n\n=== CHANNEL TAGS ===\n${cTags || 'None'}\n\n=== VIDEO DESCRIPTION ===\n${descOrSub}`;
             filename = `${safeName}_metadata_tags.txt`;

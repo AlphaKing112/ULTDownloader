@@ -28,7 +28,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=4.3">
+    <link rel="stylesheet" href="style.css?v=4.4">
 </head>
 <body>
     <div class="app-container">
@@ -545,13 +545,14 @@
 
                     <!-- TAB 7: Tags & AI Transcript (Option 9 & 10) -->
                     <div class="tool-view" id="tab-yt-tags">
-                        <p class="tool-description">Extract hidden video tags, formatted descriptions, or transcribe full speech-to-text using local Whisper AI (YouTube, Twitch, Kick).</p>
+                        <p class="tool-description">Extract hidden video tags, YouTube channel tags &amp; info (by link, @handle, or name), or transcribe speech with Whisper AI (YouTube, Twitch, Kick).</p>
 
                         <div class="form-group">
-                            <label for="tags-url"><i class="fa-solid fa-link"></i> Video Link URL (YouTube, Twitch or Kick)</label>
+                            <label for="tags-url"><i class="fa-solid fa-link"></i> Video / Channel URL or YouTuber Name (YouTube, Twitch or Kick)</label>
                             <div class="input-wrapper">
-                                <input type="url" id="tags-url" placeholder="Paste a YouTube, Twitch VOD/Clip, or Kick video link..." required>
-                                <button type="button" class="btn-paste" onclick="pasteClipboard('tags-url')"><i class="fa-regular fa-clipboard"></i></button>
+                                <input type="text" id="tags-url" placeholder="Paste a YouTube video/channel URL or type a YouTuber name / @handle (e.g. @kumamonster_tv)..." autocomplete="off" spellcheck="false" required>
+                                <button type="button" class="btn-fetch-title" onclick="lookupTagsInputNow()" title="Lookup Video or YouTube Channel Tags"><i class="fa-solid fa-magnifying-glass"></i></button>
+                                <button type="button" class="btn-paste" onclick="pasteClipboard('tags-url')" title="Paste from clipboard"><i class="fa-regular fa-clipboard"></i></button>
                             </div>
                         </div>
 
@@ -564,7 +565,7 @@
                                         <i class="fa-solid fa-tags"></i>
                                         <div class="radio-card-text">
                                             <span class="radio-card-title">Tags & Description</span>
-                                            <span class="radio-card-sub">Extract video metadata</span>
+                                            <span class="radio-card-sub">Video or YT channel tags</span>
                                         </div>
                                     </div>
                                 </label>
@@ -582,12 +583,12 @@
                         </div>
 
                         <div class="tags-summary-card" id="tags-mode-summary">
-                            <div class="tags-summary-title"><i class="fa-solid fa-sparkles"></i> Instant Video Insights</div>
+                            <div class="tags-summary-title"><i class="fa-solid fa-sparkles"></i> Instant Video &amp; Channel Insights</div>
                             <div class="tags-summary-pills">
-                                <span class="tags-summary-pill"><i class="fa-solid fa-hashtag"></i> Video SEO Tags</span>
-                                <span class="tags-summary-pill"><i class="fa-solid fa-layer-group"></i> Channel Categories</span>
-                                <span class="tags-summary-pill"><i class="fa-solid fa-chart-simple"></i> Views & Duration</span>
-                                <span class="tags-summary-pill"><i class="fa-solid fa-file-lines"></i> Full Description & .txt</span>
+                                <span class="tags-summary-pill"><i class="fa-solid fa-hashtag"></i> Video &amp; Channel Tags</span>
+                                <span class="tags-summary-pill"><i class="fa-brands fa-youtube"></i> YT Name / @Handle Lookup</span>
+                                <span class="tags-summary-pill"><i class="fa-solid fa-chart-simple"></i> Subs, Views &amp; Stats</span>
+                                <span class="tags-summary-pill"><i class="fa-solid fa-file-lines"></i> About, Links &amp; .txt</span>
                             </div>
                         </div>
 
@@ -917,28 +918,31 @@
                             </div>
                         </div>
 
+                        <div class="channel-profile-banner hidden" id="results-channel-profile"></div>
+
                         <div class="results-meta-pills hidden" id="results-meta-pills"></div>
+
+                        <!-- Channel Tags Block -->
+                        <div class="results-section-block" id="results-channel-tags-block">
+                            <div class="section-sub-header">
+                                <span id="results-channel-tags-title"><i class="fa-solid fa-layer-group"></i> Channel Tags & Categories</span>
+                                <button type="button" class="btn-icon" onclick="copyExtractedCategory('channel-tags')" title="Copy Channel Tags">
+                                    <i class="fa-regular fa-copy"></i>
+                                </button>
+                            </div>
+                            <div class="channel-tags-note hidden" id="results-channel-tags-note"></div>
+                            <div class="tags-cloud-large" id="results-channel-tags-cloud"></div>
+                        </div>
 
                         <!-- Video Tags Block -->
                         <div class="results-section-block" id="results-video-tags-block">
                             <div class="section-sub-header">
-                                <span><i class="fa-solid fa-tag"></i> Video Tags</span>
+                                <span id="results-video-tags-title"><i class="fa-solid fa-tag"></i> Video Tags</span>
                                 <button type="button" class="btn-icon" onclick="copyExtractedCategory('video-tags')" title="Copy Video Tags">
                                     <i class="fa-regular fa-copy"></i>
                                 </button>
                             </div>
                             <div class="tags-cloud-large" id="results-video-tags-cloud"></div>
-                        </div>
-
-                        <!-- Channel Tags Block -->
-                        <div class="results-section-block" id="results-channel-tags-block">
-                            <div class="section-sub-header">
-                                <span><i class="fa-solid fa-layer-group"></i> Channel Tags & Categories</span>
-                                <button type="button" class="btn-icon" onclick="copyExtractedCategory('channel-tags')" title="Copy Channel Tags">
-                                    <i class="fa-regular fa-copy"></i>
-                                </button>
-                            </div>
-                            <div class="tags-cloud-large" id="results-channel-tags-cloud"></div>
                         </div>
 
                         <!-- Description & Transcript Output Block -->
@@ -957,6 +961,14 @@
                                 <span class="transcript-search-count" id="transcript-search-count"></span>
                             </div>
                             <div class="results-text-box" id="results-text-box"></div>
+                        </div>
+
+                        <!-- Latest Channel Uploads Block (Channel Lookup Mode) -->
+                        <div class="results-section-block hidden" id="results-recent-videos-block">
+                            <div class="section-sub-header">
+                                <span id="results-recent-videos-title"><i class="fa-brands fa-youtube"></i> Latest Channel Uploads</span>
+                            </div>
+                            <div class="channel-recent-videos-list" id="results-recent-videos-list"></div>
                         </div>
                     </div>
 
@@ -1137,6 +1149,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-    <script src="app.js?v=5.0"></script>
+    <script src="app.js?v=5.1"></script>
 </body>
 </html>
