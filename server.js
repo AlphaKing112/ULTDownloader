@@ -946,43 +946,98 @@ async function searchYouTubeChannelByName(query) {
 async function extractYouTubeVideoHtmlMeta(videoUrlOrId) {
     const vid = extractYouTubeVideoId(videoUrlOrId) || (String(videoUrlOrId || '').length === 11 ? String(videoUrlOrId) : '');
     if (!vid) return null;
-    const res = await fetchYouTubePageText(`https://www.youtube.com/watch?v=${vid}`, 8500, { useCookies: true });
-    if (!res.ok || !res.text) return null;
-    const html = res.text;
-    const pr = extractJsonAfterMarker(html, 'var ytInitialPlayerResponse =');
-    const vd = pr?.videoDetails || {};
-    const mf = pr?.microformat?.playerMicroformatRenderer || {};
 
-    // Also parse <meta name="keywords"> and <meta itemprop="genre"> (works even on cloud IPs when playerResponse is gated!)
-    const metaKwRaw = (html.match(/<meta\s+name="keywords"\s+content="([^"]*)"/i) || [])[1] || '';
-    const metaKwList = decodeXmlEntities(metaKwRaw)
-        .split(',')
-        .map(s => s.trim())
-        .filter(s => s && !/^(?:video|sharing|camera phone|video phone|free|upload)$/i.test(s));
-    const metaGenre = decodeXmlEntities((html.match(/<meta\s+itemprop="genre"\s+content="([^"]*)"/i) || [])[1] || '').trim();
-    const ogTitle = decodeXmlEntities((html.match(/<meta\s+property="og:title"\s+content="([^"]*)"/i) || [])[1] || '').trim();
-    const ogDesc = decodeXmlEntities((html.match(/<meta\s+property="og:description"\s+content="([^"]*)"/i) || [])[1] || '').trim();
+    // 1. Fast InnerTube JSON API (~150ms, ~20KB) — returns full videoDetails.keywords & category even on cloud IPs!
+    const innerTubeClients = [
+        { clientName: 'WEB', clientVersion: '2.20261201.00.00', hl: 'en', gl: 'US' },
+        { clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', clientVersion: '2.0', hl: 'en', gl: 'US' }
+    ];
+    let bestPartial = null;
+    for (const clientCtx of innerTubeClients) {
+        try {
+            const headers = {
+                'Content-Type': 'application/json',
+                'User-Agent': YT_HTML_HEADERS['User-Agent'],
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Origin': 'https://www.youtube.com',
+                'Referer': `https://www.youtube.com/watch?v=${vid}`
+            };
+            const ir = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ videoId: vid, context: { client: clientCtx } }),
+                signal: AbortSignal.timeout(6500)
+            });
+            if (ir.ok) {
+                const j = await ir.json();
+                const vd = j?.videoDetails || {};
+                const mf = j?.microformat?.playerMicroformatRenderer || {};
+                const keywords = dedupeStringsPreserveOrder(Array.isArray(vd.keywords) ? vd.keywords : []);
+                const category = mf.category || '';
+                const title = vd.title || mf.title?.simpleText || '';
+                if (title || keywords.length || category) {
+                    const parsed = {
+                        id: vid,
+                        title,
+                        description: vd.shortDescription || mf.description?.simpleText || '',
+                        keywords,
+                        category,
+                        channel: vd.author || mf.ownerChannelName || '',
+                        channelId: vd.channelId || mf.externalChannelId || '',
+                        view_count: vd.viewCount ? parseInt(vd.viewCount, 10) || null : null,
+                        lengthSeconds: parseInt(vd.lengthSeconds || '0', 10) || 0,
+                        duration_string: formatDurationSeconds(vd.lengthSeconds)
+                    };
+                    if (keywords.length > 0 || (title && category)) return parsed;
+                    if (!bestPartial) bestPartial = parsed;
+                }
+            }
+        } catch (e) {}
+    }
 
-    const keywords = dedupeStringsPreserveOrder([
-        ...(Array.isArray(vd.keywords) ? vd.keywords : []),
-        ...metaKwList
-    ]);
-    const title = vd.title || mf.title?.simpleText || ogTitle || '';
-    const category = mf.category || metaGenre || '';
-    if (!title && !keywords.length && !category) return null;
+    // 2. Fallback to watch page HTML (<meta name="keywords"> + ytInitialPlayerResponse)
+    try {
+        const res = await fetchYouTubePageText(`https://www.youtube.com/watch?v=${vid}`, 8500, { useCookies: true });
+        if (res.ok && res.text) {
+            const html = res.text;
+            const pr = extractJsonAfterMarker(html, 'var ytInitialPlayerResponse =');
+            const vd = pr?.videoDetails || {};
+            const mf = pr?.microformat?.playerMicroformatRenderer || {};
 
-    return {
-        id: vid,
-        title,
-        description: vd.shortDescription || mf.description?.simpleText || ogDesc || '',
-        keywords,
-        category,
-        channel: vd.author || mf.ownerChannelName || '',
-        channelId: vd.channelId || mf.externalChannelId || '',
-        view_count: vd.viewCount ? parseInt(vd.viewCount, 10) || null : null,
-        lengthSeconds: parseInt(vd.lengthSeconds || '0', 10) || 0,
-        duration_string: formatDurationSeconds(vd.lengthSeconds)
-    };
+            const metaKwRaw = (html.match(/<meta\s+name="keywords"\s+content="([^"]*)"/i) || [])[1] || '';
+            const metaKwList = decodeXmlEntities(metaKwRaw)
+                .split(',')
+                .map(s => s.trim())
+                .filter(s => s && !/^(?:video|sharing|camera phone|video phone|free|upload)$/i.test(s));
+            const metaGenre = decodeXmlEntities((html.match(/<meta\s+itemprop="genre"\s+content="([^"]*)"/i) || [])[1] || '').trim();
+            const ogTitle = decodeXmlEntities((html.match(/<meta\s+property="og:title"\s+content="([^"]*)"/i) || [])[1] || '').trim();
+            const ogDesc = decodeXmlEntities((html.match(/<meta\s+property="og:description"\s+content="([^"]*)"/i) || [])[1] || '').trim();
+
+            const keywords = dedupeStringsPreserveOrder([
+                ...(bestPartial?.keywords || []),
+                ...(Array.isArray(vd.keywords) ? vd.keywords : []),
+                ...metaKwList
+            ]);
+            const title = vd.title || mf.title?.simpleText || bestPartial?.title || ogTitle || '';
+            const category = mf.category || bestPartial?.category || metaGenre || '';
+            if (title || keywords.length || category) {
+                return {
+                    id: vid,
+                    title,
+                    description: vd.shortDescription || mf.description?.simpleText || bestPartial?.description || ogDesc || '',
+                    keywords,
+                    category,
+                    channel: vd.author || mf.ownerChannelName || bestPartial?.channel || '',
+                    channelId: vd.channelId || mf.externalChannelId || bestPartial?.channelId || '',
+                    view_count: (vd.viewCount ? parseInt(vd.viewCount, 10) || null : null) || bestPartial?.view_count || null,
+                    lengthSeconds: (parseInt(vd.lengthSeconds || '0', 10) || 0) || bestPartial?.lengthSeconds || 0,
+                    duration_string: formatDurationSeconds(vd.lengthSeconds) || bestPartial?.duration_string || ''
+                };
+            }
+        }
+    } catch (e) {}
+
+    return bestPartial;
 }
 
 async function fetchYouTubeChannelMetadata(target) {
@@ -2488,10 +2543,29 @@ const server = http.createServer((req, res) => {
                 }
             }
 
-            // 2. Video Metadata lookup (YouTube, Twitch, Kick, etc.)
+            // 2. Video Metadata lookup (YouTube fast InnerTube first -> yt-dlp fallback for Twitch/Kick/etc.)
             const videoUrl = target.url || rawInput;
             console.log(`[Server Fetching Full Metadata & Tags]: ${videoUrl}`);
             const isYouTube = videoUrl.toLowerCase().includes('youtube.com') || videoUrl.toLowerCase().includes('youtu.be');
+            if (isYouTube) {
+                try {
+                    const fastMeta = await extractYouTubeVideoHtmlMeta(videoUrl);
+                    if (fastMeta && fastMeta.title && (fastMeta.keywords.length > 0 || fastMeta.description)) {
+                        const metadata = {
+                            title: fastMeta.title,
+                            description: fastMeta.description || 'No description provided.',
+                            video_tags: fastMeta.keywords || [],
+                            channel_tags: dedupeStringsPreserveOrder([fastMeta.category, fastMeta.channel]),
+                            channel: fastMeta.channel || 'YouTube',
+                            view_count: fastMeta.view_count,
+                            duration_string: fastMeta.duration_string || ''
+                        };
+                        console.log(`[Server Metadata Fast InnerTube]: "${metadata.title}" (${metadata.video_tags.length} video tags, ${metadata.channel_tags.length} channel tags)`);
+                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                        return res.end(JSON.stringify({ success: true, metadata }));
+                    }
+                } catch (e) {}
+            }
             const cleanUrl = videoUrl.replace(/"/g, '\\"');
             const cmd = `${getBaseYtdlpCmd(videoUrl)} --no-playlist --ignore-no-formats-error -j --no-warnings "${cleanUrl}"`;
 
