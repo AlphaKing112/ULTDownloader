@@ -3,11 +3,138 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
-const { exec, execFile, spawn } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const { promisify } = require('util');
 const execFileAsync = promisify(execFile);
 const crypto = require('crypto');
 const urlModule = require('url');
+
+const IS_CLOUD = Boolean(process.env.RENDER || process.env.RENDER_SERVICE_ID || process.platform !== 'win32');
+const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+const MAX_CONCURRENT_EXEC_JOBS = 6;
+const MAX_CONCURRENT_TRANSCRIPTS = 4;
+const MAX_RATE_LIMIT_ENTRIES = 3000;
+let activeExecJobs = 0;
+let activeTranscriptJobs = 0;
+const rateLimitStore = new Map(); // bucketKey -> { count, resetAt }
+
+function setDefaultSecurityHeaders(res) {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+}
+
+function timingSafeSecretEqual(a, b) {
+    const strA = String(a || '').trim();
+    const strB = String(b || '').trim();
+    if (!strA || !strB) return false;
+    const hashA = crypto.createHash('sha256').update(strA).digest();
+    const hashB = crypto.createHash('sha256').update(strB).digest();
+    return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function hasValidApiSecret(req) {
+    const expected = String(process.env.ULT_API_SECRET || '').trim();
+    if (!expected) return false;
+    const apiKeyHeader = String(req.headers['x-api-key'] || '').trim();
+    if (apiKeyHeader && timingSafeSecretEqual(apiKeyHeader, expected)) return true;
+    const authHeader = String(req.headers['authorization'] || '').trim();
+    if (/^bearer\s+/i.test(authHeader)) {
+        const token = authHeader.replace(/^bearer\s+/i, '').trim();
+        if (token && timingSafeSecretEqual(token, expected)) return true;
+    }
+    return false;
+}
+
+function isLocalClient(req) {
+    if (IS_CLOUD) return false;
+    const addr = String(req.socket?.remoteAddress || '');
+    return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function getClientIp(req) {
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (xff) return xff.slice(0, 64);
+    return String(req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function checkRateLimit(bucketKey, { max = 30, windowMs = 60000 } = {}) {
+    const now = Date.now();
+    if (rateLimitStore.size >= MAX_RATE_LIMIT_ENTRIES) {
+        for (const [k, v] of rateLimitStore) {
+            if (v.resetAt <= now) rateLimitStore.delete(k);
+        }
+        while (rateLimitStore.size >= MAX_RATE_LIMIT_ENTRIES) {
+            const oldest = rateLimitStore.keys().next().value;
+            rateLimitStore.delete(oldest);
+        }
+    }
+    const existing = rateLimitStore.get(bucketKey);
+    if (!existing || existing.resetAt <= now) {
+        rateLimitStore.set(bucketKey, { count: 1, resetAt: now + windowMs });
+        return { allowed: true, retryAfterSec: Math.ceil(windowMs / 1000) };
+    }
+    existing.count += 1;
+    const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+    return { allowed: existing.count <= max, retryAfterSec };
+}
+
+function isPrivateOrLocalHostname(hostname) {
+    const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    if (!h) return true;
+    if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
+        return true;
+    }
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
+        const parts = h.split('.').map(Number);
+        if (parts.some(n => !Number.isFinite(n) || n < 0 || n > 255)) return true;
+        const [a, b] = parts;
+        if (a === 0 || a === 10 || a === 127) return true;
+        if (a === 169 && b === 254) return true;
+        if (a === 172 && b >= 16 && b <= 31) return true;
+        if (a === 192 && b === 168) return true;
+        if (a === 100 && b >= 64 && b <= 127) return true;
+        return false;
+    }
+    if (h.includes(':')) {
+        if (
+            h === '::1' ||
+            h === '::' ||
+            h.startsWith('fe80:') ||
+            h.startsWith('fc') ||
+            h.startsWith('fd') ||
+            h.includes('::ffff:')
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function isSafePublicHttpUrl(raw) {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 2048 || /[\s\r\n\0]/.test(trimmed)) return false;
+    if (trimmed.startsWith('-')) return false;
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+        if (!parsed.hostname || isPrivateOrLocalHostname(parsed.hostname)) return false;
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function urlHostMatches(rawUrl, domains) {
+    try {
+        const host = new URL(rawUrl).hostname.toLowerCase();
+        return domains.some(d => host === d || host.endsWith(`.${d}`));
+    } catch {
+        return false;
+    }
+}
 
 // Token map: token -> { absPath, jobDir, expires, cleanupTimer }
 const downloadTokens = new Map();
@@ -109,10 +236,10 @@ if (process.env.YOUTUBE_COOKIES && !fs.existsSync(initialCookiesPath)) {
     }
 }
 
-function getCookiesFlag(url = '') {
+function getCookiesFilePath(url = '') {
     if (cookiesDisabled) return '';
     // ONLY apply YouTube cookies for YouTube links! (Prevents breaking Twitch, Kick, TikTok, etc.)
-    if (url && !url.toLowerCase().includes('youtube.com') && !url.toLowerCase().includes('youtu.be')) {
+    if (url && !urlHostMatches(url, ['youtube.com', 'youtu.be'])) {
         return '';
     }
 
@@ -121,65 +248,519 @@ function getCookiesFlag(url = '') {
         try {
             const stat = fs.statSync(cookiesPath);
             if (stat.size > 10) {
-                return ` --cookies "${cookiesPath}"`;
+                return cookiesPath;
             }
         } catch (e) {}
     }
     return '';
 }
 
+function getCookiesFlag(url = '') {
+    const cookiesPath = getCookiesFilePath(url);
+    return cookiesPath ? ` --cookies "${cookiesPath}"` : '';
+}
+
 const YTDLP_JS_RUNTIME = fs.existsSync('/usr/local/bin/deno') ? 'deno' : 'node';
 
-function getYtdlpClientArgs(hasCookies = false) {
+function getYtdlpExtractorClients(hasCookies = false) {
     // android/ios do not support cookies in yt-dlp; put mweb before tv/web_safari and avoid web EJS/SABR stalls
-    const clients = hasCookies ? 'mweb,tv,web_safari' : 'android,ios,web_creator,tv';
-    return ` --extractor-args "youtube:player_client=${clients}"`;
+    return hasCookies ? 'mweb,tv,web_safari' : 'android,ios,web_creator,tv';
 }
 
-function injectYtdlpFlags(command, { cookiesFlag = '', isYT = false, isKick = false } = {}) {
-    let out = command;
-    const prefixFlags = [];
+function getBaseYtdlpArgs(url = '', { includeCookies = true } = {}) {
+    const args = [];
+    const isYouTube = Boolean(url) && urlHostMatches(url, ['youtube.com', 'youtu.be']);
+    const isKick = Boolean(url) && urlHostMatches(url, ['kick.com']);
+    const cookiesPath = includeCookies && isYouTube ? getCookiesFilePath(url) : '';
 
-    if (!out.includes('--impersonate') && isKick) {
-        prefixFlags.push('--impersonate Chrome');
+    if (cookiesPath) {
+        args.push('--cookies', cookiesPath);
     }
-    if (!out.includes('--js-runtimes')) {
-        prefixFlags.push(`--js-runtimes ${YTDLP_JS_RUNTIME}`);
+    if (isKick) {
+        args.push('--impersonate', 'Chrome');
     }
-    if (cookiesFlag && !out.includes('--cookies')) {
-        prefixFlags.push(cookiesFlag.trim());
+    if (isYouTube) {
+        args.push(
+            '--force-ipv4',
+            '--user-agent', CHROME_UA,
+            '--extractor-args', `youtube:player_client=${getYtdlpExtractorClients(Boolean(cookiesPath))}`,
+            '--concurrent-fragments', '5'
+        );
     }
+    args.push('--js-runtimes', YTDLP_JS_RUNTIME);
+    return args;
+}
+
+// --- Safe Command Parser & Strict Allowlist for /api/execute (ZERO shell execution / ZERO RCE) ---
+const ALLOWED_YTDLP_BOOL_FLAGS = new Set([
+    '--newline', '--no-part', '--no-playlist', '-x',
+    '--force-keyframes-at-cuts', '--force-ipv4',
+    '--skip-download', '--write-thumbnail', '--no-warnings'
+]);
+const ALLOWED_YTDLP_POSTPROCESSOR_ARGS = new Set([
+    'Merger+ffmpeg:-movflags +faststart',
+    'Merger+ffmpeg:-c copy -avoid_negative_ts make_zero -movflags +faststart'
+]);
+const ALLOWED_YTDLP_DOWNLOADER_ARGS = new Set([
+    'ffmpeg_i:-fflags +discardcorrupt+igndts'
+]);
+const ALLOWED_AUDIO_FORMATS = new Set(['mp3', 'm4a', 'wav', 'opus', 'flac', 'aac']);
+const ALLOWED_MERGE_FORMATS = new Set(['mp4', 'mkv', 'webm']);
+const ALLOWED_THUMB_FORMATS = new Set(['jpg', 'png', 'webp']);
+const ALLOWED_FFMPEG_CODECS = new Set(['copy', 'libx264', 'aac', 'libmp3lame']);
+const ALLOWED_FFMPEG_PRESETS = new Set(['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium']);
+const ALLOWED_ROBOCOPY_FLAGS = new Set(['/E', '/XO', '/MIR', '/R:1', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS']);
+
+function splitChainedCommandsSafe(rawCommand) {
+    if (typeof rawCommand !== 'string') throw new Error('Command must be a string');
+    const trimmed = rawCommand.trim();
+    if (!trimmed || trimmed.length > 4096) throw new Error('Command empty or too long');
+    if (/[\r\n\0]/.test(trimmed)) throw new Error('Invalid control characters in command');
+
+    const segments = [];
+    let current = '';
+    let inQuotes = false;
+
+    for (let i = 0; i < trimmed.length; i++) {
+        const ch = trimmed[i];
+        const next = trimmed[i + 1];
+
+        if (ch === '"' && trimmed[i - 1] !== '\\') {
+            inQuotes = !inQuotes;
+            current += ch;
+            continue;
+        }
+        if (ch === '`' || (ch === '$' && next === '(')) {
+            throw new Error('Shell command substitution is not permitted');
+        }
+        if (!inQuotes) {
+            if (ch === ';' || ch === '|' || ch === '>' || ch === '<') {
+                throw new Error(`Shell operator "${ch}" is not permitted`);
+            }
+            if (ch === '&') {
+                if (next === '&') {
+                    if (current.trim()) segments.push(current.trim());
+                    current = '';
+                    i += 1;
+                    continue;
+                }
+                throw new Error('Single "&" background operator is not permitted');
+            }
+        }
+        current += ch;
+    }
+
+    if (inQuotes) throw new Error('Unclosed quote in command');
+    if (current.trim()) segments.push(current.trim());
+    if (segments.length === 0 || segments.length > 15) {
+        throw new Error('Too many or empty chained commands');
+    }
+    return segments;
+}
+
+function tokenizeCommandSafe(segment) {
+    const tokens = [];
+    let current = '';
+    let inQuotes = false;
+    let hasToken = false;
+
+    for (let i = 0; i < segment.length; i++) {
+        const ch = segment[i];
+        if (ch === '"') {
+            inQuotes = !inQuotes;
+            hasToken = true;
+            continue;
+        }
+        if (!inQuotes && /\s/.test(ch)) {
+            if (hasToken) {
+                tokens.push(current);
+                current = '';
+                hasToken = false;
+            }
+            continue;
+        }
+        current += ch;
+        hasToken = true;
+    }
+    if (inQuotes) throw new Error('Unclosed quote in command');
+    if (hasToken) tokens.push(current);
+    return tokens;
+}
+
+function resolveSafeDownloadsPath(rawPath, { jobDir = null, isolateJob = false, allowTemplate = false } = {}) {
+    const str = String(rawPath || '').trim();
+    if (!str || str.length > 260 || /[\r\n\0]/.test(str)) {
+        throw new Error('Invalid output path');
+    }
+    const normalized = str.replace(/\\/g, '/');
+    if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) {
+        throw new Error('Absolute paths are not permitted');
+    }
+    const parts = normalized.split('/').filter(Boolean);
+    if (parts.length === 0 || parts.some(p => p === '..' || p === '.')) {
+        throw new Error('Path traversal is not permitted');
+    }
+    if (!allowTemplate && /[<>|*?"]/.test(normalized)) {
+        throw new Error('Invalid characters in file path');
+    }
+    if (parts[0].toLowerCase() === 'downloads') {
+        parts.shift();
+    }
+    if (parts.length === 0) {
+        throw new Error('File path must specify a target inside downloads/');
+    }
+
+    if (isolateJob && jobDir) {
+        const baseName = parts[parts.length - 1];
+        if (!baseName || baseName === '.' || baseName === '..') {
+            throw new Error('Invalid isolated filename');
+        }
+        const resolved = path.resolve(jobDir, baseName);
+        if (!resolved.startsWith(jobDir + path.sep)) {
+            throw new Error('Output path escapes job directory');
+        }
+        return resolved;
+    }
+
+    const resolved = path.resolve(DOWNLOADS_DIR, ...parts);
+    if (!resolved.startsWith(DOWNLOADS_DIR + path.sep)) {
+        throw new Error('Output path escapes downloads directory');
+    }
+    return resolved;
+}
+
+function resolveSafeDownloadsDir(rawDir) {
+    const str = String(rawDir || '').trim().replace(/\\/g, '/');
+    if (!str || str.length > 200 || /[\r\n\0<>|*?"]/.test(str)) {
+        throw new Error('Invalid output directory');
+    }
+    if (str.startsWith('/') || /^[A-Za-z]:/.test(str)) {
+        throw new Error('Absolute directory paths are not permitted');
+    }
+    const parts = str.split('/').filter(Boolean);
+    if (parts.some(p => p === '..' || p === '.')) {
+        throw new Error('Path traversal in directory is not permitted');
+    }
+    if (parts[0] && parts[0].toLowerCase() === 'downloads') {
+        parts.shift();
+    }
+    const resolved = parts.length > 0 ? path.resolve(DOWNLOADS_DIR, ...parts) : DOWNLOADS_DIR;
+    if (resolved !== DOWNLOADS_DIR && !resolved.startsWith(DOWNLOADS_DIR + path.sep)) {
+        throw new Error('Directory escapes downloads/');
+    }
+    return resolved;
+}
+
+function buildValidatedYtdlpStep(tokens, { jobDir, isolateJob, includeCookies = true } = {}) {
+    const userFlags = [];
+    let url = '';
+    let endOfFlags = false;
+    let hasExtractorArgs = false;
+    let hasImpersonate = false;
+    let hasOutput = false;
+    let sectionDurationSec = 0;
+
+    for (let i = 1; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (tok === '--') {
+            endOfFlags = true;
+            continue;
+        }
+        if (endOfFlags || !tok.startsWith('-')) {
+            if (url) throw new Error('Only one URL is permitted per yt-dlp invocation');
+            if (!isSafePublicHttpUrl(tok)) throw new Error('Invalid or disallowed target URL');
+            url = tok.trim();
+            continue;
+        }
+
+        if (ALLOWED_YTDLP_BOOL_FLAGS.has(tok)) {
+            userFlags.push(tok);
+            continue;
+        }
+
+        const next = tokens[i + 1];
+        if (next === undefined) throw new Error(`Missing value for flag ${tok}`);
+
+        if (tok === '--js-runtimes') {
+            if (!/^(node|deno)$/i.test(next)) throw new Error('Unsupported js-runtime');
+            i += 1; // Server injects YTDLP_JS_RUNTIME
+        } else if (tok === '--impersonate') {
+            if (!/^chrome$/i.test(next)) throw new Error('Unsupported impersonate target');
+            hasImpersonate = true;
+            userFlags.push('--impersonate', 'Chrome');
+            i += 1;
+        } else if (tok === '-f' || tok === '--format') {
+            if (!/^[A-Za-z0-9_+/\[\]=<>^.,:\s-]{1,200}$/.test(next)) throw new Error('Invalid format selector');
+            userFlags.push('-f', next);
+            i += 1;
+        } else if (tok === '-S' || tok === '--format-sort') {
+            if (!/^[A-Za-z0-9_,:+-]{1,80}$/.test(next)) throw new Error('Invalid format sort');
+            userFlags.push('-S', next);
+            i += 1;
+        } else if (tok === '--audio-format') {
+            if (!ALLOWED_AUDIO_FORMATS.has(next.toLowerCase())) throw new Error('Unsupported audio format');
+            userFlags.push('--audio-format', next.toLowerCase());
+            i += 1;
+        } else if (tok === '--audio-quality') {
+            if (!/^[0-9]{1,3}K?$/i.test(next)) throw new Error('Invalid audio quality');
+            userFlags.push('--audio-quality', next);
+            i += 1;
+        } else if (tok === '--merge-output-format') {
+            if (!ALLOWED_MERGE_FORMATS.has(next.toLowerCase())) throw new Error('Unsupported merge format');
+            userFlags.push('--merge-output-format', next.toLowerCase());
+            i += 1;
+        } else if (tok === '--convert-thumbnails') {
+            if (!ALLOWED_THUMB_FORMATS.has(next.toLowerCase())) throw new Error('Unsupported thumbnail format');
+            userFlags.push('--convert-thumbnails', next.toLowerCase());
+            i += 1;
+        } else if (tok === '--download-sections') {
+            if (!/^\*?[0-9:.]{1,20}-[0-9:.]{1,20}$/.test(next)) throw new Error('Invalid download section range');
+            const m = next.match(/^\*?([0-9:.]+)-([0-9:.]+)$/);
+            if (m) {
+                const sStart = parseTimestampToSeconds(m[1]);
+                const sEnd = parseTimestampToSeconds(m[2]);
+                if (sEnd > sStart) sectionDurationSec = Math.max(sectionDurationSec, sEnd - sStart);
+            }
+            userFlags.push('--download-sections', next);
+            i += 1;
+        } else if (tok === '--sleep-requests') {
+            const num = Number(next);
+            if (!Number.isFinite(num) || num < 0 || num > 30) throw new Error('Invalid sleep-requests value');
+            userFlags.push('--sleep-requests', String(num));
+            i += 1;
+        } else if (tok === '--extractor-args') {
+            if (!/^youtube:player_client=[a-z0-9_,]{1,60}$/i.test(next)) throw new Error('Disallowed extractor-args');
+            hasExtractorArgs = true;
+            userFlags.push('--extractor-args', next);
+            i += 1;
+        } else if (tok === '--match-filter') {
+            if (!/^duration\s*[<>=]+\s*\d{1,6}$/i.test(next)) throw new Error('Disallowed match-filter');
+            userFlags.push('--match-filter', next);
+            i += 1;
+        } else if (tok === '--playlist-end') {
+            const n = parseInt(next, 10);
+            if (!Number.isInteger(n) || n < 1 || n > 50) throw new Error('playlist-end must be between 1 and 50');
+            userFlags.push('--playlist-end', String(n));
+            i += 1;
+        } else if (tok === '--concurrent-fragments') {
+            const n = parseInt(next, 10);
+            if (!Number.isInteger(n) || n < 1 || n > 8) throw new Error('Invalid concurrent-fragments');
+            userFlags.push('--concurrent-fragments', String(n));
+            i += 1;
+        } else if (tok === '--postprocessor-args') {
+            if (!ALLOWED_YTDLP_POSTPROCESSOR_ARGS.has(next)) throw new Error('Disallowed postprocessor-args');
+            userFlags.push('--postprocessor-args', next);
+            i += 1;
+        } else if (tok === '--downloader-args') {
+            if (!ALLOWED_YTDLP_DOWNLOADER_ARGS.has(next)) throw new Error('Disallowed downloader-args');
+            userFlags.push('--downloader-args', next);
+            i += 1;
+        } else if (tok === '-o' || tok === '--output') {
+            const safeOut = resolveSafeDownloadsPath(next, { jobDir, isolateJob, allowTemplate: true });
+            hasOutput = true;
+            userFlags.push('-o', safeOut);
+            i += 1;
+        } else if (tok === '--download-archive') {
+            const safeArchive = resolveSafeDownloadsPath(next, { jobDir: null, isolateJob: false, allowTemplate: false });
+            userFlags.push('--download-archive', safeArchive);
+            i += 1;
+        } else {
+            throw new Error(`Disallowed yt-dlp option: ${tok}`);
+        }
+    }
+
+    if (!url) throw new Error('yt-dlp command requires a valid http(s) URL');
+
+    const isYT = urlHostMatches(url, ['youtube.com', 'youtu.be']);
+    const isKick = urlHostMatches(url, ['kick.com']);
+    const cookiesPath = includeCookies && isYT ? getCookiesFilePath(url) : '';
+
+    const serverPrefix = [];
+    if (isKick && !hasImpersonate) serverPrefix.push('--impersonate', 'Chrome');
+    serverPrefix.push('--js-runtimes', YTDLP_JS_RUNTIME);
+    if (cookiesPath) serverPrefix.push('--cookies', cookiesPath);
     if (isYT) {
-        if (!out.includes('--force-ipv4')) {
-            prefixFlags.push('--force-ipv4');
-        }
-        if (!out.includes('--user-agent')) {
-            prefixFlags.push('--user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"');
-        }
-        if (!out.includes('--concurrent-fragments')) {
-            prefixFlags.push('--concurrent-fragments 5');
-        }
-        if (!out.includes('--extractor-args')) {
-            prefixFlags.push(getYtdlpClientArgs(Boolean(cookiesFlag && !out.includes('--cookies')) || out.includes('--cookies')).trim());
+        if (!userFlags.includes('--force-ipv4')) serverPrefix.push('--force-ipv4');
+        serverPrefix.push('--user-agent', CHROME_UA);
+        if (!userFlags.includes('--concurrent-fragments')) serverPrefix.push('--concurrent-fragments', '5');
+        if (!hasExtractorArgs) {
+            serverPrefix.push('--extractor-args', `youtube:player_client=${getYtdlpExtractorClients(Boolean(cookiesPath))}`);
         }
     }
+    if (!hasOutput) {
+        const defaultOut = resolveSafeDownloadsPath('downloads/%(title)s.%(ext)s', { jobDir, isolateJob, allowTemplate: true });
+        userFlags.push('-o', defaultOut);
+    }
 
-    if (prefixFlags.length === 0) return out;
-    const joined = prefixFlags.join(' ');
-    // Replace only yt-dlp command invocations (not matches inside video titles)
-    return out.replace(/(^|(?:&&|\|\||;)\s*)yt-dlp\b/g, `$1yt-dlp ${joined}`);
+    return {
+        bin: 'yt-dlp',
+        args: [...serverPrefix, ...userFlags, '--', url],
+        url,
+        isYT,
+        isKick,
+        usedCookies: Boolean(cookiesPath),
+        sectionDurationSec
+    };
 }
 
-function getBaseYtdlpCmd(url = '') {
-    const cookiesFlag = getCookiesFlag(url);
-    const impersonateFlag = (url && url.toLowerCase().includes('kick.com')) ? ' --impersonate Chrome' : '';
-    const isYouTube = url && (url.toLowerCase().includes('youtube.com') || url.toLowerCase().includes('youtu.be'));
-    const clientOverride = isYouTube ? getYtdlpClientArgs(Boolean(cookiesFlag)) : '';
-    const ytArgs = isYouTube ? ` --force-ipv4 --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"${clientOverride} --concurrent-fragments 5` : '';
-    if (cookiesFlag) {
-        return `yt-dlp${cookiesFlag}${impersonateFlag}${ytArgs} --js-runtimes ${YTDLP_JS_RUNTIME}`;
+function buildValidatedAutoEditorStep(tokens, { jobDir, isolateJob }) {
+    const args = [];
+    let inputPath = '';
+
+    for (let i = 1; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (!tok.startsWith('-')) {
+            if (inputPath) throw new Error('Only one input file permitted for auto-editor');
+            inputPath = resolveSafeDownloadsPath(tok, { jobDir, isolateJob, allowTemplate: false });
+            args.unshift(inputPath);
+            continue;
+        }
+        const next = tokens[i + 1];
+        if (next === undefined) throw new Error(`Missing value for auto-editor flag ${tok}`);
+        if (tok === '--edit') {
+            if (!/^audio:-?\d{1,3}dB$/i.test(next)) throw new Error('Invalid auto-editor --edit value');
+            args.push('--edit', next);
+            i += 1;
+        } else if (tok === '--margin') {
+            if (!/^\d{1,5}(?:ms|s|sec)?$/i.test(next)) throw new Error('Invalid auto-editor --margin value');
+            args.push('--margin', next);
+            i += 1;
+        } else if (tok === '--output' || tok === '-o') {
+            const safeOut = resolveSafeDownloadsPath(next, { jobDir, isolateJob, allowTemplate: false });
+            args.push('--output', safeOut);
+            i += 1;
+        } else {
+            throw new Error(`Disallowed auto-editor option: ${tok}`);
+        }
     }
-    return `yt-dlp${impersonateFlag}${ytArgs} --js-runtimes ${YTDLP_JS_RUNTIME}`;
+
+    if (!inputPath) throw new Error('auto-editor requires an input file inside downloads/');
+    return { bin: 'auto-editor', args, isYT: false, isKick: false, usedCookies: false, sectionDurationSec: 0 };
+}
+
+function buildValidatedFfmpegStep(tokens, { jobDir, isolateJob, isLocal }) {
+    const args = [];
+    let hasInput = false;
+    let outputPath = '';
+
+    for (let i = 1; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (tok === '-y' || tok === '-vn') {
+            args.push(tok);
+            continue;
+        }
+        if (!tok.startsWith('-')) {
+            if (outputPath) throw new Error('Only one output file permitted for ffmpeg');
+            const safeOut = resolveSafeDownloadsPath(tok, { jobDir, isolateJob, allowTemplate: false });
+            if (!/\.(mp4|mp3)$/i.test(safeOut)) throw new Error('ffmpeg output must be .mp4 or .mp3');
+            outputPath = safeOut;
+            continue;
+        }
+
+        const next = tokens[i + 1];
+        if (next === undefined) throw new Error(`Missing value for ffmpeg flag ${tok}`);
+
+        if (tok === '-i') {
+            if (hasInput) throw new Error('Only one ffmpeg input file permitted');
+            hasInput = true;
+            if (isLocal && process.platform === 'win32') {
+                const resolvedLocal = path.resolve(next);
+                if (!fs.existsSync(resolvedLocal)) throw new Error('Input media file not found');
+                args.push('-i', resolvedLocal);
+            } else {
+                const safeIn = resolveSafeDownloadsPath(next, { jobDir: null, isolateJob: false, allowTemplate: false });
+                args.push('-i', safeIn);
+            }
+            i += 1;
+        } else if (tok === '-c' || tok === '-c:v' || tok === '-c:a') {
+            if (!ALLOWED_FFMPEG_CODECS.has(next)) throw new Error(`Disallowed ffmpeg codec: ${next}`);
+            args.push(tok, next);
+            i += 1;
+        } else if (tok === '-preset') {
+            if (!ALLOWED_FFMPEG_PRESETS.has(next)) throw new Error(`Disallowed ffmpeg preset: ${next}`);
+            args.push('-preset', next);
+            i += 1;
+        } else if (tok === '-crf') {
+            const crf = parseInt(next, 10);
+            if (!Number.isInteger(crf) || crf < 14 || crf > 35) throw new Error('Invalid ffmpeg -crf');
+            args.push('-crf', String(crf));
+            i += 1;
+        } else if (tok === '-b:a') {
+            if (!/^\d{2,3}k$/i.test(next)) throw new Error('Invalid ffmpeg -b:a');
+            args.push('-b:a', next);
+            i += 1;
+        } else if (tok === '-q:a') {
+            const qa = parseInt(next, 10);
+            if (!Number.isInteger(qa) || qa < 0 || qa > 9) throw new Error('Invalid ffmpeg -q:a');
+            args.push('-q:a', String(qa));
+            i += 1;
+        } else if (tok === '-movflags') {
+            if (next !== '+faststart') throw new Error('Disallowed ffmpeg -movflags');
+            args.push('-movflags', '+faststart');
+            i += 1;
+        } else {
+            throw new Error(`Disallowed ffmpeg option: ${tok}`);
+        }
+    }
+
+    if (!hasInput || !outputPath) throw new Error('ffmpeg requires an input and output file');
+    args.push(outputPath);
+    return { bin: 'ffmpeg', args, isYT: false, isKick: false, usedCookies: false, sectionDurationSec: 0 };
+}
+
+function parseAndValidateExecuteCommand(rawCommand, { jobDir, isolateJob, isLocal, includeCookies = true } = {}) {
+    const segments = splitChainedCommandsSafe(rawCommand);
+    const steps = [];
+    const dirsToCreate = [];
+
+    for (const seg of segments) {
+        const tokens = tokenizeCommandSafe(seg);
+        if (tokens.length === 0) continue;
+
+        // Safely translate app.js multi-section prefix: `if not exist "downloads/..." mkdir "downloads/..."`
+        if (
+            tokens.length === 6 &&
+            tokens[0].toLowerCase() === 'if' &&
+            tokens[1].toLowerCase() === 'not' &&
+            tokens[2].toLowerCase() === 'exist' &&
+            tokens[4].toLowerCase() === 'mkdir'
+        ) {
+            dirsToCreate.push(resolveSafeDownloadsDir(tokens[5]));
+            continue;
+        }
+        if (tokens.length === 2 && tokens[0].toLowerCase() === 'mkdir') {
+            dirsToCreate.push(resolveSafeDownloadsDir(tokens[1]));
+            continue;
+        }
+
+        const bin = tokens[0].toLowerCase();
+        if (bin === 'yt-dlp') {
+            steps.push(buildValidatedYtdlpStep(tokens, { jobDir, isolateJob, includeCookies }));
+        } else if (bin === 'auto-editor') {
+            steps.push(buildValidatedAutoEditorStep(tokens, { jobDir, isolateJob }));
+        } else if (bin === 'ffmpeg') {
+            steps.push(buildValidatedFfmpegStep(tokens, { jobDir, isolateJob, isLocal }));
+        } else if (bin === 'robocopy') {
+            if (!isLocal || process.platform !== 'win32') {
+                const err = new Error('HDD Mirror (robocopy) is only available when running locally on Windows.');
+                err.statusCode = 403;
+                throw err;
+            }
+            if (tokens.length < 3) throw new Error('robocopy requires source and destination');
+            const src = path.resolve(tokens[1]);
+            const dest = path.resolve(tokens[2]);
+            const flags = tokens.slice(3);
+            if (flags.some(f => !ALLOWED_ROBOCOPY_FLAGS.has(f.toUpperCase()))) {
+                throw new Error('Disallowed robocopy flag');
+            }
+            steps.push({ bin: 'robocopy', args: [src, dest, ...flags], isYT: false, isKick: false, usedCookies: false, sectionDurationSec: 0 });
+        } else {
+            throw new Error(`Disallowed executable: ${tokens[0]}`);
+        }
+    }
+
+    if (steps.length === 0) throw new Error('No runnable download steps found');
+    return { steps, dirsToCreate };
 }
 
 // --- Channel VOD / Highlight / Clip Browser (Twitch + Kick) ---
@@ -1628,8 +2209,33 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
 }
 
 const server = http.createServer((req, res) => {
+    setDefaultSecurityHeaders(res);
     const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     let pathname = parsedUrl.pathname;
+
+    // Rate-limit public API endpoints (trusted callers with ULT_API_SECRET or localhost get higher ceilings)
+    if (pathname.startsWith('/api/') && pathname !== '/api/health' && pathname !== '/api/download-file') {
+        const isTrusted = hasValidApiSecret(req) || isLocalClient(req);
+        const clientIp = getClientIp(req);
+        let rule = { key: 'api_default', max: isTrusted ? 180 : 40, windowMs: 60000 };
+        if (pathname === '/api/execute') {
+            rule = { key: 'api_exec', max: isTrusted ? 60 : 10, windowMs: 60000 };
+        } else if (pathname === '/api/fetch-transcript') {
+            rule = { key: 'api_transcript', max: isTrusted ? 30 : 6, windowMs: 60000 };
+        } else if (pathname === '/api/clip-preview' || pathname === '/api/channel-videos') {
+            rule = { key: 'api_browse', max: isTrusted ? 240 : 60, windowMs: 60000 };
+        } else if (pathname === '/api/upload-cookies') {
+            rule = { key: 'api_cookies', max: 10, windowMs: 60000 };
+        }
+        const rl = checkRateLimit(`${rule.key}:${clientIp}`, rule);
+        if (!rl.allowed) {
+            res.writeHead(429, {
+                'Content-Type': 'application/json',
+                'Retry-After': String(rl.retryAfterSec)
+            });
+            return res.end(JSON.stringify({ success: false, error: 'Too many requests. Please wait a moment and try again.' }));
+        }
+    }
 
     // SEO Robots.txt for Google Indexing
     if (pathname === '/robots.txt') {
@@ -1803,205 +2409,381 @@ const server = http.createServer((req, res) => {
         return;
     }
 
-    // API Command Execution Endpoint (Chunked Real-Time Progress Stream)
+    // API Command Execution Endpoint (Safe Allowlisted Spawn + Chunked Real-Time Progress Stream)
     if (pathname === '/api/execute' && req.method === 'POST') {
+        if (activeExecJobs >= MAX_CONCURRENT_EXEC_JOBS) {
+            res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '5' });
+            return res.end(JSON.stringify({ error: 'Server is currently busy processing other downloads. Try again in a few seconds.' }));
+        }
+
         readJsonBody(req).then(({ command, tabId, cropMode }) => {
             if (!command) {
                 res.writeHead(400, { 'Content-Type': 'application/json' });
                 return res.end(JSON.stringify({ error: 'Command required' }));
             }
 
-                const singleFileTabs = new Set(['tab-quick-download', 'tab-section-clipper', 'tab-silence-cutter', 'tab-file-converter']);
-                const isolateJob = singleFileTabs.has(tabId) || (!tabId && !command.includes('robocopy') && !command.includes('/shorts') && !command.includes('/yt-sections'));
-                let jobDir = null;
-                let baseCommand = command;
+            const isLocal = isLocalClient(req);
+            const singleFileTabs = new Set(['tab-quick-download', 'tab-section-clipper', 'tab-silence-cutter', 'tab-file-converter']);
+            const isolateJob = singleFileTabs.has(tabId) || (!tabId && !String(command).includes('robocopy') && !String(command).includes('/shorts') && !String(command).includes('/yt-sections'));
+            const jobId = isolateJob ? `${Date.now()}_${crypto.randomBytes(4).toString('hex')}` : null;
+            const jobDir = isolateJob ? path.join(DOWNLOADS_DIR, `.job_${jobId}`) : null;
 
-                if (isolateJob) {
-                    const jobId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-                    jobDir = path.join(DOWNLOADS_DIR, `.job_${jobId}`);
-                    if (!fs.existsSync(jobDir)) fs.mkdirSync(jobDir, { recursive: true });
-                    // Redirect relative downloads/ output targets into this job's isolated directory (preserving ffmpeg -i input paths)
-                    baseCommand = baseCommand
-                        .replace(/(-o|--output)\s+"downloads[\/\\]/gi, `$1 "downloads/.job_${jobId}/`)
-                        .replace(/auto-editor\s+"downloads[\/\\]/gi, `auto-editor "downloads/.job_${jobId}/`);
-                    if (baseCommand.trimStart().startsWith('ffmpeg')) {
-                        baseCommand = baseCommand.replace(/(?<!-i\s+)"downloads[\/\\]/gi, `"downloads/.job_${jobId}/`);
-                    }
-                }
-
-                const cookiesFlag = getCookiesFlag(baseCommand);
-                const isYT = baseCommand.toLowerCase().includes('youtube.com') || baseCommand.toLowerCase().includes('youtu.be');
-                const isKick = baseCommand.toLowerCase().includes('kick.com');
-
-                let finalCommand = baseCommand;
-                if (/\byt-dlp\b/.test(finalCommand)) {
-                    finalCommand = injectYtdlpFlags(finalCommand, { cookiesFlag, isYT, isKick });
-                }
-
-                // Parse target section duration for accurate live percentage calculation on long clips
-                let sectionDurationSec = 0;
-                const sectionMatch = finalCommand.match(/--download-sections\s+["']?\*?([0-9:]+(?:\.[0-9]+)?)-([0-9:]+(?:\.[0-9]+)?)/i);
-                if (sectionMatch) {
-                    const sStart = parseTimestampToSeconds(sectionMatch[1]);
-                    const sEnd = parseTimestampToSeconds(sectionMatch[2]);
-                    if (sEnd > sStart) {
-                        sectionDurationSec = sEnd - sStart;
-                        console.log(`[Server] Detected clip target duration: ${sectionDurationSec}s (${sectionMatch[1]} to ${sectionMatch[2]})`);
-                    }
-                }
-
-                console.log(`[Server Executing Command Stream]: ${finalCommand}`);
-
-                res.writeHead(200, {
-                    'Content-Type': 'application/x-ndjson; charset=utf-8',
-                    'Cache-Control': 'no-cache, no-transform',
-                    'Connection': 'keep-alive',
-                    'X-Accel-Buffering': 'no'
+            let parsedPlan;
+            try {
+                parsedPlan = parseAndValidateExecuteCommand(command, {
+                    jobDir,
+                    isolateJob,
+                    isLocal,
+                    includeCookies: true
                 });
+            } catch (valErr) {
+                console.warn(`[Security] Rejected /api/execute command: ${valErr.message}`);
+                res.writeHead(valErr.statusCode || 400, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ error: valErr.message || 'Disallowed command' }));
+            }
+
+            if (jobDir && !fs.existsSync(jobDir)) {
+                fs.mkdirSync(jobDir, { recursive: true });
+            }
+            for (const dirPath of parsedPlan.dirsToCreate) {
+                if (!fs.existsSync(dirPath)) {
+                    fs.mkdirSync(dirPath, { recursive: true });
+                }
+            }
+
+            const sectionDurationSec = parsedPlan.steps.reduce((max, st) => Math.max(max, st.sectionDurationSec || 0), 0);
+            if (sectionDurationSec > 0) {
+                console.log(`[Server] Detected clip target duration: ${sectionDurationSec}s`);
+            }
+            console.log(`[Server Executing Validated Plan]: ${parsedPlan.steps.map(s => `${s.bin} (${s.args.length} args)`).join(' && ')}`);
+
+            activeExecJobs += 1;
+            let jobSlotReleased = false;
+            const releaseJobSlot = () => {
+                if (!jobSlotReleased) {
+                    jobSlotReleased = true;
+                    activeExecJobs = Math.max(0, activeExecJobs - 1);
+                }
+            };
+
+            res.writeHead(200, {
+                'Content-Type': 'application/x-ndjson; charset=utf-8',
+                'Cache-Control': 'no-cache, no-transform',
+                'Connection': 'keep-alive',
+                'X-Accel-Buffering': 'no'
+            });
+
+            res.write(JSON.stringify({
+                text: '[Download Initiated] Connecting to stream & buffering media segments...',
+                type: 'system',
+                percent: 0.1,
+                speed: '--',
+                eta: '--'
+            }) + '\n');
+
+            let clientAborted = false;
+            let activeChild = null;
+            let processTimeout = null;
+            const clearProcessTimeout = () => {
+                if (processTimeout) {
+                    clearTimeout(processTimeout);
+                    processTimeout = null;
+                }
+            };
+
+            res.on('close', () => {
+                if (!res.writableFinished) {
+                    clientAborted = true;
+                    clearProcessTimeout();
+                    releaseJobSlot();
+                    if (activeChild && !activeChild.killed) {
+                        try { activeChild.kill('SIGTERM'); } catch (e) {}
+                    }
+                }
+            });
+
+            const cleanupJobDir = () => {
+                if (jobDir && fs.existsSync(jobDir)) {
+                    try { fs.rmSync(jobDir, { recursive: true, force: true }); } catch (e) {}
+                }
+            };
+
+            const scanDirRecursive = (dir, minMtimeMs = 0) => {
+                const found = [];
+                if (!fs.existsSync(dir)) return found;
+                const entries = fs.readdirSync(dir, { withFileTypes: true });
+                for (const e of entries) {
+                    const full = path.join(dir, e.name);
+                    if (e.isDirectory()) {
+                        if (!jobDir && e.name.startsWith('.job_')) continue;
+                        found.push(...scanDirRecursive(full, minMtimeMs));
+                    } else {
+                        if (e.name.endsWith('.part') || e.name.endsWith('.ytdl') || e.name.endsWith('.temp') || e.name.startsWith('temp_sb_')) continue;
+                        const stat = fs.statSync(full);
+                        if (stat.size > 0 && stat.mtimeMs >= minMtimeMs) {
+                            found.push({ p: full, t: stat.mtimeMs, s: stat.size });
+                        }
+                    }
+                }
+                return found;
+            };
+
+            const finishResponse = (finalCode, lastStepUsedYtCookies = false) => {
+                clearProcessTimeout();
+                releaseJobSlot();
+                if (clientAborted || res.writableEnded) {
+                    cleanupJobDir();
+                    return;
+                }
+
+                if (finalCode === 0 && lastStepUsedYtCookies) {
+                    cookiesRejectedByYouTube = false;
+                }
+                let outputFile = null;
+                if (finalCode === 0) {
+                    try {
+                        const searchRoot = jobDir || path.join(__dirname, 'downloads');
+                        const minTime = jobDir ? 0 : (Date.now() - 120000);
+                        const allFiles = scanDirRecursive(searchRoot, minTime);
+                        if (allFiles.length > 0) {
+                            allFiles.sort((a, b) => b.t - a.t || b.s - a.s);
+                            outputFile = path.relative(__dirname, allFiles[0].p).replace(/\\/g, '/');
+                        }
+                    } catch (e) {}
+                }
+
+                let downloadToken = null;
+                let fileName = null;
+                if (finalCode === 0 && outputFile) {
+                    const absFilePath = path.join(__dirname, outputFile);
+                    console.log(`[Server] Output file: ${absFilePath}, exists: ${fs.existsSync(absFilePath)}`);
+                    if (fs.existsSync(absFilePath)) {
+                        downloadToken = crypto.randomBytes(16).toString('hex');
+                        fileName = path.basename(absFilePath);
+                        downloadTokens.set(downloadToken, { absPath: absFilePath, jobDir, expires: Date.now() + 600000 });
+                        console.log(`[Server] Token created: ${downloadToken} for file: ${fileName}`);
+                        for (const [k, v] of downloadTokens) {
+                            if (v.expires < Date.now()) {
+                                if (v.cleanupTimer) clearTimeout(v.cleanupTimer);
+                                if (v.jobDir) {
+                                    try { fs.rmSync(v.jobDir, { recursive: true, force: true }); } catch (e) {}
+                                }
+                                downloadTokens.delete(k);
+                            }
+                        }
+                    }
+                } else if (finalCode !== 0 || !outputFile) {
+                    cleanupJobDir();
+                }
+
+                res.write(JSON.stringify({ done: true, exitCode: finalCode, outputFile, downloadToken, fileName }) + '\n');
+                res.end();
+            };
+
+            const maybeRunVerticalCrop = (code, lastStepUsedYtCookies) => {
+                const needsVerticalCrop = code === 0 && (cropMode === 'vertical_crop' || cropMode === 'vertical_blur') && jobDir;
+                if (!needsVerticalCrop) {
+                    return finishResponse(code, lastStepUsedYtCookies);
+                }
+
+                const jobFiles = scanDirRecursive(jobDir, 0).filter(f => /\.(mp4|mkv|webm|mov)$/i.test(f.p));
+                if (jobFiles.length === 0) {
+                    return finishResponse(code, lastStepUsedYtCookies);
+                }
+
+                jobFiles.sort((a, b) => b.s - a.s);
+                const rawFile = jobFiles[0].p;
+                const parsedRaw = path.parse(rawFile);
+                const finalBaseName = parsedRaw.name.endsWith('_9x16') ? parsedRaw.name : `${parsedRaw.name}_9x16`;
+                const tempCroppedFile = path.join(parsedRaw.dir, `.tmp_9x16_${parsedRaw.name}.mp4`);
+                const finalCroppedFile = path.join(parsedRaw.dir, `${finalBaseName}.mp4`);
+
+                const cropArgs = cropMode === 'vertical_blur'
+                    ? [
+                        '-y', '-i', rawFile,
+                        '-filter_complex', '[0:v]scale=1080:1920:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1920:(iw-1080)/2:(ih-1920)/2,boxblur=25:2[bg];[0:v]scale=1080:-2:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1',
+                        '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p',
+                        '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempCroppedFile
+                    ]
+                    : [
+                        '-y', '-i', rawFile,
+                        '-vf', 'scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920:(iw-1080)/2:(ih-1920)/2,setsar=1',
+                        '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p',
+                        '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempCroppedFile
+                    ];
 
                 res.write(JSON.stringify({
-                    text: '[Download Initiated] Connecting to stream & buffering media segments...',
+                    text: `[Vertical 9:16 Render] Formatting clip (${cropMode === 'vertical_blur' ? '9:16 Blurred Backdrop' : '9:16 Center Crop'})...`,
                     type: 'system',
-                    percent: 0.1,
-                    speed: '--',
-                    eta: '--'
+                    percent: 90,
+                    speed: 'FFmpeg 9:16',
+                    eta: 'Rendering...'
                 }) + '\n');
 
-                let clientAborted = false;
-                let activeChild = null;
-                res.on('close', () => {
-                    if (!res.writableFinished) {
-                        clientAborted = true;
-                        if (activeChild && !activeChild.killed) {
-                            try { activeChild.kill('SIGTERM'); } catch (e) {}
-                        }
-                    }
-                });
+                const cropChild = spawn('ffmpeg', cropArgs, { shell: false, windowsHide: true });
+                activeChild = cropChild;
+                clearProcessTimeout();
+                processTimeout = setTimeout(() => {
+                    try { cropChild.kill('SIGTERM'); } catch (e) {}
+                }, 10 * 60 * 1000);
 
-                const cleanupJobDir = () => {
-                    if (jobDir && fs.existsSync(jobDir)) {
-                        try { fs.rmSync(jobDir, { recursive: true, force: true }); } catch (e) {}
-                    }
-                };
-
-                const runExecAttempt = (cmdToRun, { allowCookieRetry = false } = {}) => {
-                    const child = exec(cmdToRun, { maxBuffer: 1024 * 1024 * 50, windowsHide: true });
-                    activeChild = child;
-
-                    let hasInvalidCookies = false;
-                    let sawBotOrFormatError = false;
-                    let currentPhase = 'video';
-
-                    const handleOutput = (data, defaultType = 'info') => {
+                if (cropChild.stderr) {
+                    cropChild.stderr.on('data', d => {
                         if (clientAborted || res.writableEnded) return;
-                        const text = data.toString();
-                        if (text.includes('cookies are no longer valid')) {
-                            hasInvalidCookies = true;
+                        const t = d.toString();
+                        const m = t.match(/time=\s*([0-9:]+(?:\.[0-9]+)?)/i);
+                        if (m && sectionDurationSec > 0) {
+                            const sec = parseTimestampToSeconds(m[1]);
+                            const pct = Math.min(99.5, 90 + (sec / sectionDurationSec) * 9.5);
+                            res.write(JSON.stringify({ percent: parseFloat(pct.toFixed(1)), speed: 'FFmpeg 9:16', eta: 'Encoding' }) + '\n');
                         }
-                        if (text.includes('Sign in to confirm you') || text.includes('not a bot') || text.includes('Requested format is not available')) {
-                            sawBotOrFormatError = true;
-                        }
-                        const lines = text.split(/[\r\n]+/);
+                    });
+                }
+                cropChild.on('close', (cropCode) => {
+                    clearProcessTimeout();
+                    if (cropCode === 0 && fs.existsSync(tempCroppedFile)) {
+                        try { fs.unlinkSync(rawFile); } catch (e) {}
+                        try { fs.renameSync(tempCroppedFile, finalCroppedFile); } catch (e) {}
+                        res.write(JSON.stringify({ text: '[Vertical 9:16 Render] Ready for Shorts / TikTok / Reels!', type: 'success', percent: 100 }) + '\n');
+                        return finishResponse(0, lastStepUsedYtCookies);
+                    }
+                    try { if (fs.existsSync(tempCroppedFile)) fs.unlinkSync(tempCroppedFile); } catch (e) {}
+                    res.write(JSON.stringify({ text: '[Vertical 9:16 Warning] Crop encode failed; falling back to original cut.', type: 'system' }) + '\n');
+                    finishResponse(0, lastStepUsedYtCookies);
+                });
+                cropChild.on('error', () => {
+                    clearProcessTimeout();
+                    finishResponse(0, lastStepUsedYtCookies);
+                });
+            };
 
-                        lines.forEach(line => {
-                            const trimmed = line.trim();
-                            if (!trimmed) return;
+            const runStepSequence = (steps, stepIndex = 0, { allowRetry = true } = {}) => {
+                const step = steps[stepIndex];
+                if (!step) return maybeRunVerticalCrop(0, false);
 
-                            if (trimmed.startsWith('[hls @') && (trimmed.includes('Skip') || trimmed.includes('#EXT-X-'))) {
-                                return;
-                            }
+                const child = spawn(step.bin, step.args, { shell: false, windowsHide: true });
+                activeChild = child;
+                clearProcessTimeout();
+                processTimeout = setTimeout(() => {
+                    try { child.kill('SIGTERM'); } catch (e) {}
+                }, 10 * 60 * 1000);
 
-                            let percentMatch = trimmed.match(/\[download\]\s+(\d+(?:\.\d+)?)%/i);
-                            let speedMatch = trimmed.match(/at\s+([0-9\.]+\s*[KMGk]?i?B\/s)/i) || trimmed.match(/speed=\s*([0-9\.]+\s*x)/i);
-                            let etaMatch = trimmed.match(/ETA\s+([0-9:]+)/i);
+                let hasInvalidCookies = false;
+                let sawBotOrFormatError = false;
+                let currentPhase = 'video';
 
-                            if (trimmed.includes('[download] Destination:')) {
-                                if (/\.(m4a|webm|opus|mp3|aac)$/i.test(trimmed) || trimmed.includes('.f140') || trimmed.includes('.f251')) {
-                                    currentPhase = 'audio';
-                                }
-                            } else if (trimmed.includes('[Merger]') || trimmed.includes('[Fixup')) {
-                                percentMatch = [null, '99.0'];
-                                speedMatch = speedMatch || [null, 'Merging MP4...'];
-                            } else if (trimmed.includes('[ExtractAudio]')) {
-                                percentMatch = [null, '98.5'];
-                                speedMatch = speedMatch || [null, 'Extracting Audio...'];
-                            }
+                const handleOutput = (data, defaultType = 'info') => {
+                    if (clientAborted || res.writableEnded) return;
+                    const text = data.toString();
+                    if (text.includes('cookies are no longer valid')) {
+                        hasInvalidCookies = true;
+                    }
+                    if (text.includes('Sign in to confirm you') || text.includes('not a bot') || text.includes('Requested format is not available')) {
+                        sawBotOrFormatError = true;
+                    }
+                    const lines = text.split(/[\r\n]+/);
 
-                            if (trimmed.includes('time=') && (trimmed.includes('frame=') || trimmed.includes('size='))) {
-                                const timeMatch = trimmed.match(/time=\s*([0-9:]+(?:\.[0-9]+)?)/i);
-                                const ffmpegSpeedMatch = trimmed.match(/speed=\s*([0-9\.]+)x/i);
-
-                                if (timeMatch) {
-                                    const curSec = parseTimestampToSeconds(timeMatch[1]);
-                                    if (sectionDurationSec > 0) {
-                                        const calcPercent = Math.min(99.5, Math.max(0.1, (curSec / sectionDurationSec) * 100));
-                                        percentMatch = [null, calcPercent.toFixed(1)];
-
-                                        if (ffmpegSpeedMatch) {
-                                            const speedMultiplier = parseFloat(ffmpegSpeedMatch[1]) || 1;
-                                            speedMatch = [null, `${ffmpegSpeedMatch[1]}x`];
-                                            if (speedMultiplier > 0) {
-                                                const remainingSec = Math.max(0, sectionDurationSec - curSec);
-                                                const etaSeconds = Math.round(remainingSec / speedMultiplier);
-                                                const m = Math.floor(etaSeconds / 60).toString().padStart(2, '0');
-                                                const s = (etaSeconds % 60).toString().padStart(2, '0');
-                                                etaMatch = [null, `${m}:${s}`];
-                                            }
-                                        }
-                                    } else {
-                                        percentMatch = [null, Math.min(99, Math.floor(curSec)).toString()];
-                                    }
-                                }
-                            }
-
-                            let logType = defaultType;
-                            if (trimmed.includes('[Ready]') || trimmed.includes('100%')) logType = 'success';
-                            else if (trimmed.includes('[Error]') || trimmed.includes('ERROR:')) logType = 'error';
-
-                            let mappedPercent = percentMatch ? parseFloat(percentMatch[1]) : null;
-                            if (mappedPercent !== null && currentPhase === 'audio' && trimmed.startsWith('[download]')) {
-                                // Smooth transition for second audio stream: map 0-100% -> 88-98%
-                                mappedPercent = parseFloat((88 + mappedPercent * 0.1).toFixed(1));
-                            }
-
-                            const payload = {
-                                text: trimmed,
-                                type: logType,
-                                percent: mappedPercent,
-                                speed: speedMatch ? speedMatch[1] : null,
-                                eta: etaMatch ? etaMatch[1] : null
-                            };
-
-                            res.write(JSON.stringify(payload) + '\n');
-                        });
-                    };
-
-                    if (child.stdout) child.stdout.on('data', d => handleOutput(d, 'info'));
-                    if (child.stderr) child.stderr.on('data', d => handleOutput(d, 'system'));
-
-                    child.on('close', (code) => {
-                        if (clientAborted || res.writableEnded) {
-                            cleanupJobDir();
+                    lines.forEach(line => {
+                        const trimmed = line.trim();
+                        if (!trimmed) return;
+                        if (trimmed.startsWith('[hls @') && (trimmed.includes('Skip') || trimmed.includes('#EXT-X-'))) {
                             return;
                         }
 
-                        if (hasInvalidCookies) {
-                            cookiesRejectedByYouTube = true;
-                            try {
-                                const cookiesPath = path.join(__dirname, 'cookies.txt');
-                                if (fs.existsSync(cookiesPath)) {
-                                    fs.unlinkSync(cookiesPath);
-                                    console.log('[Cookies] Auto-deleted expired cookies.txt file.');
-                                }
-                            } catch (e) {}
+                        let percentMatch = trimmed.match(/\[download\]\s+(\d+(?:\.\d+)?)%/i);
+                        let speedMatch = trimmed.match(/at\s+([0-9\.]+\s*[KMGk]?i?B\/s)/i) || trimmed.match(/speed=\s*([0-9\.]+\s*x)/i);
+                        let etaMatch = trimmed.match(/ETA\s+([0-9:]+)/i);
+
+                        if (trimmed.includes('[download] Destination:')) {
+                            if (/\.(m4a|webm|opus|mp3|aac)$/i.test(trimmed) || trimmed.includes('.f140') || trimmed.includes('.f251')) {
+                                currentPhase = 'audio';
+                            }
+                        } else if (trimmed.includes('[Merger]') || trimmed.includes('[Fixup')) {
+                            percentMatch = [null, '99.0'];
+                            speedMatch = speedMatch || [null, 'Merging MP4...'];
+                        } else if (trimmed.includes('[ExtractAudio]')) {
+                            percentMatch = [null, '98.5'];
+                            speedMatch = speedMatch || [null, 'Extracting Audio...'];
                         }
 
-                        // Auto-retry once without cookies (using android/ios client) if cookie-authenticated YT attempt hit bot/cookie rejection
-                        if (code !== 0 && allowCookieRetry && isYT && cmdToRun.includes('--cookies') && (hasInvalidCookies || sawBotOrFormatError)) {
-                            cookiesRejectedByYouTube = true;
-                            cleanupJobDir();
-                            if (jobDir && !fs.existsSync(jobDir)) fs.mkdirSync(jobDir, { recursive: true });
-                            const cookielessCmd = injectYtdlpFlags(baseCommand, { cookiesFlag: '', isYT, isKick });
+                        if (trimmed.includes('time=') && (trimmed.includes('frame=') || trimmed.includes('size='))) {
+                            const timeMatch = trimmed.match(/time=\s*([0-9:]+(?:\.[0-9]+)?)/i);
+                            const ffmpegSpeedMatch = trimmed.match(/speed=\s*([0-9\.]+)x/i);
+                            if (timeMatch) {
+                                const curSec = parseTimestampToSeconds(timeMatch[1]);
+                                if (sectionDurationSec > 0) {
+                                    const calcPercent = Math.min(99.5, Math.max(0.1, (curSec / sectionDurationSec) * 100));
+                                    percentMatch = [null, calcPercent.toFixed(1)];
+                                    if (ffmpegSpeedMatch) {
+                                        const speedMultiplier = parseFloat(ffmpegSpeedMatch[1]) || 1;
+                                        speedMatch = [null, `${ffmpegSpeedMatch[1]}x`];
+                                        if (speedMultiplier > 0) {
+                                            const remainingSec = Math.max(0, sectionDurationSec - curSec);
+                                            const etaSeconds = Math.round(remainingSec / speedMultiplier);
+                                            const m = Math.floor(etaSeconds / 60).toString().padStart(2, '0');
+                                            const s = (etaSeconds % 60).toString().padStart(2, '0');
+                                            etaMatch = [null, `${m}:${s}`];
+                                        }
+                                    }
+                                } else {
+                                    percentMatch = [null, Math.min(99, Math.floor(curSec)).toString()];
+                                }
+                            }
+                        }
+
+                        let logType = defaultType;
+                        if (trimmed.includes('[Ready]') || trimmed.includes('100%')) logType = 'success';
+                        else if (trimmed.includes('[Error]') || trimmed.includes('ERROR:')) logType = 'error';
+
+                        let mappedPercent = percentMatch ? parseFloat(percentMatch[1]) : null;
+                        if (mappedPercent !== null && currentPhase === 'audio' && trimmed.startsWith('[download]')) {
+                            mappedPercent = parseFloat((88 + mappedPercent * 0.1).toFixed(1));
+                        }
+
+                        res.write(JSON.stringify({
+                            text: trimmed,
+                            type: logType,
+                            percent: mappedPercent,
+                            speed: speedMatch ? speedMatch[1] : null,
+                            eta: etaMatch ? etaMatch[1] : null
+                        }) + '\n');
+                    });
+                };
+
+                if (child.stdout) child.stdout.on('data', d => handleOutput(d, 'info'));
+                if (child.stderr) child.stderr.on('data', d => handleOutput(d, 'system'));
+
+                child.on('close', (code) => {
+                    clearProcessTimeout();
+                    if (clientAborted || res.writableEnded) {
+                        releaseJobSlot();
+                        cleanupJobDir();
+                        return;
+                    }
+
+                    if (hasInvalidCookies) {
+                        cookiesRejectedByYouTube = true;
+                        try {
+                            const cookiesPath = path.join(__dirname, 'cookies.txt');
+                            if (fs.existsSync(cookiesPath)) {
+                                fs.unlinkSync(cookiesPath);
+                                console.log('[Cookies] Auto-deleted expired cookies.txt file.');
+                            }
+                        } catch (e) {}
+                    }
+
+                    // Auto-retry once without cookies if cookie-authenticated YT attempt hit bot/cookie rejection
+                    if (code !== 0 && allowRetry && step.bin === 'yt-dlp' && step.isYT && step.usedCookies && (hasInvalidCookies || sawBotOrFormatError)) {
+                        cookiesRejectedByYouTube = true;
+                        cleanupJobDir();
+                        if (jobDir && !fs.existsSync(jobDir)) fs.mkdirSync(jobDir, { recursive: true });
+                        try {
+                            const retryPlan = parseAndValidateExecuteCommand(command, {
+                                jobDir,
+                                isolateJob,
+                                isLocal,
+                                includeCookies: false
+                            });
                             res.write(JSON.stringify({
                                 text: '[Anti-Bot Auto-Retry] Cookies expired or rejected by YouTube client. Retrying cleanly with cookieless Android/iOS client...',
                                 type: 'system',
@@ -2009,171 +2791,69 @@ const server = http.createServer((req, res) => {
                                 speed: 'Retrying...',
                                 eta: '--'
                             }) + '\n');
-                            return runExecAttempt(cookielessCmd, { allowCookieRetry: false });
+                            return runStepSequence(retryPlan.steps, stepIndex, { allowRetry: false });
+                        } catch (retryErr) {
+                            return finishResponse(code, false);
                         }
+                    }
 
-                        // Auto-retry Kick UUIDv7 VODs via webpage og:video .m3u8 when yt-dlp's legacy Kick v1 API returns 404
-                        const kickVodUrlMatch = isKick && cmdToRun.match(/https?:\/\/(?:www\.)?kick\.com\/[^\s"']+\/videos?\/[A-Za-z0-9_-]+/i);
-                        if (code !== 0 && allowCookieRetry && kickVodUrlMatch) {
-                            const kickPageUrl = kickVodUrlMatch[0];
-                            res.write(JSON.stringify({
-                                text: '[Kick VOD Resolver] Resolving direct Kick HLS stream from VOD page...',
-                                type: 'system',
-                                percent: 2,
-                                speed: 'Resolving...',
-                                eta: '--'
-                            }) + '\n');
-                            return fetchKickPageMeta(kickPageUrl).then(meta => {
-                                if (clientAborted || res.writableEnded) return cleanupJobDir();
-                                if (meta && meta.previewUrl) {
-                                    cleanupJobDir();
-                                    if (jobDir && !fs.existsSync(jobDir)) fs.mkdirSync(jobDir, { recursive: true });
-                                    const directCmd = cmdToRun.replace(kickPageUrl, meta.previewUrl);
-                                    res.write(JSON.stringify({
-                                        text: '[Kick VOD Resolver] Direct HLS stream found — starting download!',
-                                        type: 'info',
-                                        percent: 5,
-                                        speed: 'Connecting...',
-                                        eta: '--'
-                                    }) + '\n');
-                                    return runExecAttempt(directCmd, { allowCookieRetry: false });
-                                }
-                                finishResponse(code);
-                            }).catch(() => finishResponse(code));
-                        }
-
-                        const scanDirRecursive = (dir, minMtimeMs = 0) => {
-                            const found = [];
-                            if (!fs.existsSync(dir)) return found;
-                            const entries = fs.readdirSync(dir, { withFileTypes: true });
-                            for (const e of entries) {
-                                const full = path.join(dir, e.name);
-                                if (e.isDirectory()) {
-                                    // Skip internal job directories unless explicitly scanning a jobDir
-                                    if (!jobDir && e.name.startsWith('.job_')) continue;
-                                    found.push(...scanDirRecursive(full, minMtimeMs));
-                                } else {
-                                    if (e.name.endsWith('.part') || e.name.endsWith('.ytdl') || e.name.endsWith('.temp') || e.name.startsWith('temp_sb_')) continue;
-                                    const stat = fs.statSync(full);
-                                    if (stat.size > 0 && stat.mtimeMs >= minMtimeMs) {
-                                        found.push({ p: full, t: stat.mtimeMs, s: stat.size });
-                                    }
-                                }
+                    // Auto-retry Kick UUIDv7 VODs via webpage og:video .m3u8 when yt-dlp's legacy Kick v1 API returns 404
+                    const isKickVodUrl = step.bin === 'yt-dlp' && step.isKick && step.url && /kick\.com\/[^\s"']+\/videos?\/[A-Za-z0-9_-]+/i.test(step.url);
+                    if (code !== 0 && allowRetry && isKickVodUrl) {
+                        res.write(JSON.stringify({
+                            text: '[Kick VOD Resolver] Resolving direct Kick HLS stream from VOD page...',
+                            type: 'system',
+                            percent: 2,
+                            speed: 'Resolving...',
+                            eta: '--'
+                        }) + '\n');
+                        return fetchKickPageMeta(step.url).then(meta => {
+                            if (clientAborted || res.writableEnded) {
+                                releaseJobSlot();
+                                return cleanupJobDir();
                             }
-                            return found;
-                        };
-
-                        const finishResponse = (finalCode) => {
-                            if (finalCode === 0 && isYT && cmdToRun.includes('--cookies')) {
-                                cookiesRejectedByYouTube = false;
-                            }
-                            let outputFile = null;
-                            if (finalCode === 0) {
-                                try {
-                                    const searchRoot = jobDir || path.join(__dirname, 'downloads');
-                                    const minTime = jobDir ? 0 : (Date.now() - 120000);
-                                    const allFiles = scanDirRecursive(searchRoot, minTime);
-                                    if (allFiles.length > 0) {
-                                        allFiles.sort((a, b) => b.t - a.t || b.s - a.s);
-                                        outputFile = path.relative(__dirname, allFiles[0].p).replace(/\\/g, '/');
-                                    }
-                                } catch (e) {}
-                            }
-
-                            let downloadToken = null;
-                            let fileName = null;
-                            if (finalCode === 0 && outputFile) {
-                                const absFilePath = path.join(__dirname, outputFile);
-                                console.log(`[Server] Output file: ${absFilePath}, exists: ${fs.existsSync(absFilePath)}`);
-                                if (fs.existsSync(absFilePath)) {
-                                    downloadToken = crypto.randomBytes(16).toString('hex');
-                                    fileName = path.basename(absFilePath);
-                                    downloadTokens.set(downloadToken, { absPath: absFilePath, jobDir, expires: Date.now() + 600000 });
-                                    console.log(`[Server] Token created: ${downloadToken} for file: ${fileName}`);
-                                    for (const [k, v] of downloadTokens) {
-                                        if (v.expires < Date.now()) {
-                                            if (v.cleanupTimer) clearTimeout(v.cleanupTimer);
-                                            if (v.jobDir) {
-                                                try { fs.rmSync(v.jobDir, { recursive: true, force: true }); } catch (e) {}
-                                            }
-                                            downloadTokens.delete(k);
-                                        }
-                                    }
-                                }
-                            } else if (finalCode !== 0 || !outputFile) {
+                            if (meta && meta.previewUrl && isSafePublicHttpUrl(meta.previewUrl)) {
                                 cleanupJobDir();
-                            }
-
-                            res.write(JSON.stringify({ done: true, exitCode: finalCode, outputFile, downloadToken, fileName }) + '\n');
-                            res.end();
-                        };
-
-                        // Optional Step 2: 9:16 Vertical Framing / Crop for TikTok / Shorts / Reels
-                        const needsVerticalCrop = code === 0 && (cropMode === 'vertical_crop' || cropMode === 'vertical_blur') && jobDir;
-                        if (needsVerticalCrop) {
-                            const jobFiles = scanDirRecursive(jobDir, 0).filter(f => /\.(mp4|mkv|webm|mov)$/i.test(f.p));
-                            if (jobFiles.length > 0) {
-                                jobFiles.sort((a, b) => b.s - a.s);
-                                const rawFile = jobFiles[0].p;
-                                const parsedRaw = path.parse(rawFile);
-                                const finalBaseName = parsedRaw.name.endsWith('_9x16') ? parsedRaw.name : `${parsedRaw.name}_9x16`;
-                                const tempCroppedFile = path.join(parsedRaw.dir, `.tmp_9x16_${parsedRaw.name}.mp4`);
-                                const finalCroppedFile = path.join(parsedRaw.dir, `${finalBaseName}.mp4`);
-                                const vfFilter = cropMode === 'vertical_blur'
-                                    ? `-filter_complex "[0:v]scale=1080:1920:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1920:(iw-1080)/2:(ih-1920)/2,boxblur=25:2[bg];[0:v]scale=1080:-2:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"`
-                                    : `-vf "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920:(iw-1080)/2:(ih-1920)/2,setsar=1"`;
-                                const ffmpegCropCmd = `ffmpeg -y -i "${rawFile}" ${vfFilter} -c:v libx264 -preset fast -crf 20 -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart "${tempCroppedFile}"`;
-
-                                res.write(JSON.stringify({
-                                    text: `[Vertical 9:16 Render] Formatting clip (${cropMode === 'vertical_blur' ? '9:16 Blurred Backdrop' : '9:16 Center Crop'})...`,
-                                    type: 'system',
-                                    percent: 90,
-                                    speed: 'FFmpeg 9:16',
-                                    eta: 'Rendering...'
-                                }) + '\n');
-
-                                const cropChild = exec(ffmpegCropCmd, { maxBuffer: 1024 * 1024 * 25, windowsHide: true });
-                                activeChild = cropChild;
-                                if (cropChild.stderr) {
-                                    cropChild.stderr.on('data', d => {
-                                        if (clientAborted || res.writableEnded) return;
-                                        const t = d.toString();
-                                        const m = t.match(/time=\s*([0-9:]+(?:\.[0-9]+)?)/i);
-                                        if (m && sectionDurationSec > 0) {
-                                            const sec = parseTimestampToSeconds(m[1]);
-                                            const pct = Math.min(99.5, 90 + (sec / sectionDurationSec) * 9.5);
-                                            res.write(JSON.stringify({ percent: parseFloat(pct.toFixed(1)), speed: 'FFmpeg 9:16', eta: 'Encoding' }) + '\n');
-                                        }
-                                    });
-                                }
-                                cropChild.on('close', (cropCode) => {
-                                    if (cropCode === 0 && fs.existsSync(tempCroppedFile)) {
-                                        try { fs.unlinkSync(rawFile); } catch (e) {}
-                                        try { fs.renameSync(tempCroppedFile, finalCroppedFile); } catch (e) {}
-                                        res.write(JSON.stringify({ text: '[Vertical 9:16 Render] Ready for Shorts / TikTok / Reels!', type: 'success', percent: 100 }) + '\n');
-                                        return finishResponse(0);
-                                    }
-                                    try { if (fs.existsSync(tempCroppedFile)) fs.unlinkSync(tempCroppedFile); } catch (e) {}
-                                    res.write(JSON.stringify({ text: '[Vertical 9:16 Warning] Crop encode failed; falling back to original cut.', type: 'system' }) + '\n');
-                                    finishResponse(0);
+                                if (jobDir && !fs.existsSync(jobDir)) fs.mkdirSync(jobDir, { recursive: true });
+                                const updatedSteps = steps.map((st, idx) => {
+                                    if (idx !== stepIndex) return st;
+                                    const nextArgs = [...st.args];
+                                    nextArgs[nextArgs.length - 1] = meta.previewUrl;
+                                    return { ...st, args: nextArgs, url: meta.previewUrl };
                                 });
-                                return;
+                                res.write(JSON.stringify({
+                                    text: '[Kick VOD Resolver] Direct HLS stream found — starting download!',
+                                    type: 'info',
+                                    percent: 5,
+                                    speed: 'Connecting...',
+                                    eta: '--'
+                                }) + '\n');
+                                return runStepSequence(updatedSteps, stepIndex, { allowRetry: false });
                             }
-                        }
+                            finishResponse(code, false);
+                        }).catch(() => finishResponse(code, false));
+                    }
 
-                        finishResponse(code);
-                    });
+                    const stepSucceeded = step.bin === 'robocopy' ? (typeof code === 'number' && code < 8) : (code === 0);
+                    if (stepSucceeded && stepIndex + 1 < steps.length) {
+                        return runStepSequence(steps, stepIndex + 1, { allowRetry: true });
+                    }
 
-                    child.on('error', (err) => {
-                        cleanupJobDir();
-                        if (!res.writableEnded) {
-                            res.write(JSON.stringify({ text: `Execution Error: ${err.message}`, type: 'error', done: true }) + '\n');
-                            res.end();
-                        }
-                    });
-                };
+                    maybeRunVerticalCrop(code, Boolean(step.isYT && step.usedCookies));
+                });
 
-                runExecAttempt(finalCommand, { allowCookieRetry: true });
+                child.on('error', (err) => {
+                    clearProcessTimeout();
+                    releaseJobSlot();
+                    cleanupJobDir();
+                    if (!res.writableEnded) {
+                        res.write(JSON.stringify({ text: `Execution Error: ${err.message}`, type: 'error', done: true }) + '\n');
+                        res.end();
+                    }
+                });
+            };
+
+            runStepSequence(parsedPlan.steps, 0, { allowRetry: true });
         }).catch(err => {
             if (!res.headersSent) {
                 res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
@@ -2314,16 +2994,17 @@ const server = http.createServer((req, res) => {
     // API Fast Thumbnail Fetching Endpoint (YouTube direct / storyboard, Twitch GQL, Kick API - No Python!)
     if (pathname === '/api/fetch-thumbnail' && req.method === 'POST') {
         readJsonBody(req).then(async ({ url, timestamp, title, format }) => {
-            if (!url) {
+            if (!url || !isSafePublicHttpUrl(String(url))) {
                 res.writeHead(400, { 'Content-Type': 'application/json' });
-                return res.end(JSON.stringify({ success: false, error: 'URL required' }));
+                return res.end(JSON.stringify({ success: false, error: 'Valid public http(s) URL required' }));
             }
 
+                const cleanThumbUrl = String(url).trim();
                 const outExt = String(format || 'jpg').toLowerCase() === 'png' ? 'png' : 'jpg';
-                console.log(`[Server Fetching Thumbnail]: ${url} (timestamp: ${timestamp || 'default cover'}, format: ${outExt})`);
-                const isYouTube = url.toLowerCase().includes('youtube.com') || url.toLowerCase().includes('youtu.be');
-                const isTwitch = url.toLowerCase().includes('twitch.tv');
-                const isKick = url.toLowerCase().includes('kick.com');
+                console.log(`[Server Fetching Thumbnail]: ${cleanThumbUrl} (timestamp: ${timestamp || 'default cover'}, format: ${outExt})`);
+                const isYouTube = urlHostMatches(cleanThumbUrl, ['youtube.com', 'youtu.be']);
+                const isTwitch = urlHostMatches(cleanThumbUrl, ['twitch.tv']);
+                const isKick = urlHostMatches(cleanThumbUrl, ['kick.com']);
 
                 // 1. YouTube: Resolved highest existing cover OR exact timestamp frame extraction
                 if (isYouTube) {
@@ -2584,8 +3265,12 @@ const server = http.createServer((req, res) => {
 
             // 2. Video Metadata lookup (YouTube fast InnerTube first -> yt-dlp fallback for Twitch/Kick/etc.)
             const videoUrl = target.url || rawInput;
+            if (!isSafePublicHttpUrl(videoUrl)) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, error: 'Valid public http(s) URL required' }));
+            }
             console.log(`[Server Fetching Full Metadata & Tags]: ${videoUrl}`);
-            const isYouTube = videoUrl.toLowerCase().includes('youtube.com') || videoUrl.toLowerCase().includes('youtu.be');
+            const isYouTube = urlHostMatches(videoUrl, ['youtube.com', 'youtu.be']);
             if (isYouTube) {
                 try {
                     const fastMeta = await extractYouTubeVideoHtmlMeta(videoUrl);
@@ -2605,13 +3290,17 @@ const server = http.createServer((req, res) => {
                     }
                 } catch (e) {}
             }
-            const cleanUrl = videoUrl.replace(/"/g, '\\"');
-            const cmd = `${getBaseYtdlpCmd(videoUrl)} --no-playlist --ignore-no-formats-error -j --no-warnings "${cleanUrl}"`;
+            const metaArgs = [
+                ...getBaseYtdlpArgs(videoUrl),
+                '--no-playlist', '--ignore-no-formats-error', '-j', '--no-warnings',
+                '--', videoUrl
+            ];
+            const metaUsedCookies = metaArgs.includes('--cookies');
 
-            exec(cmd, { maxBuffer: 1024 * 1024 * 10, windowsHide: true, timeout: 45000 }, async (error, stdout, stderr) => {
+            execFile('yt-dlp', metaArgs, { shell: false, maxBuffer: 1024 * 1024 * 10, windowsHide: true, timeout: 45000 }, async (error, stdout, stderr) => {
                 if (error || !stdout || !stdout.trim()) {
                     const errDetail = (stderr || error?.message || 'No metadata returned').trim();
-                    if (cmd.includes('--cookies') && /not a bot|Sign in to confirm|cookies are no longer valid/i.test(errDetail)) {
+                    if (metaUsedCookies && /not a bot|Sign in to confirm|cookies are no longer valid/i.test(errDetail)) {
                         cookiesRejectedByYouTube = true;
                     }
                     console.error(`[Server Metadata Fetch Error]: ${errDetail}`);
@@ -2706,20 +3395,45 @@ const server = http.createServer((req, res) => {
 
     // API Subtitle & AI Speech Transcript Endpoint (Whisper AI + Voice Speaker Detection across YouTube/Twitch/Kick + Fast YouTube Captions)
     if (pathname === '/api/fetch-transcript' && req.method === 'POST') {
+        if (activeTranscriptJobs >= MAX_CONCURRENT_TRANSCRIPTS) {
+            res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '5' });
+            return res.end(JSON.stringify({ error: 'Transcript server is busy right now. Try again shortly.' }));
+        }
+
         readJsonBody(req).then(({ url, start, end, full, engine, detectSpeakers, language, title }) => {
-            if (!url) {
+            if (!url || !isSafePublicHttpUrl(String(url))) {
                 res.writeHead(400, { 'Content-Type': 'application/json' });
-                return res.end(JSON.stringify({ error: 'URL required' }));
+                return res.end(JSON.stringify({ error: 'Valid public http(s) URL required' }));
+            }
+            const safeUrl = String(url).trim();
+            const safeStart = start ? String(start).trim() : '';
+            const safeEnd = end ? String(end).trim() : '';
+            if (safeStart && !/^[0-9:.]{1,20}$/.test(safeStart)) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ error: 'Invalid start timestamp' }));
+            }
+            if (safeEnd && safeEnd.toLowerCase() !== 'full' && !/^[0-9:.]{1,20}$/.test(safeEnd)) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ error: 'Invalid end timestamp' }));
             }
 
-            const lowerUrl = String(url).toLowerCase();
-            const isYouTube = lowerUrl.includes('youtube.com') || lowerUrl.includes('youtu.be');
-            const isTwitch = lowerUrl.includes('twitch.tv');
-            const isKick = lowerUrl.includes('kick.com');
+            activeTranscriptJobs += 1;
+            let transcriptSlotReleased = false;
+            const releaseTranscriptSlot = () => {
+                if (!transcriptSlotReleased) {
+                    transcriptSlotReleased = true;
+                    activeTranscriptJobs = Math.max(0, activeTranscriptJobs - 1);
+                }
+            };
+
+            const lowerUrl = safeUrl.toLowerCase();
+            const isYouTube = urlHostMatches(safeUrl, ['youtube.com', 'youtu.be']);
+            const isTwitch = urlHostMatches(safeUrl, ['twitch.tv']);
+            const isKick = urlHostMatches(safeUrl, ['kick.com']);
             const platform = isYouTube
                 ? 'youtube'
                 : (isTwitch
-                    ? ((lowerUrl.includes('clips.twitch.tv/') || lowerUrl.includes('/clip/')) ? 'twitch_clip' : (/twitch\.tv\/videos\/\d+/i.test(url) ? 'twitch_vod' : 'twitch'))
+                    ? ((lowerUrl.includes('clips.twitch.tv/') || lowerUrl.includes('/clip/')) ? 'twitch_clip' : (/twitch\.tv\/videos\/\d+/i.test(safeUrl) ? 'twitch_vod' : 'twitch'))
                     : (isKick
                         ? ((lowerUrl.includes('/clips/') || lowerUrl.includes('clip=')) ? 'kick_clip' : ((lowerUrl.includes('/video/') || lowerUrl.includes('/videos/') || lowerUrl.includes('video=')) ? 'kick_vod' : 'kick'))
                         : 'other'));
@@ -2728,10 +3442,10 @@ const server = http.createServer((req, res) => {
             const wantSpeakers = detectSpeakers !== false;
             const chosenLang = (language === 'auto') ? 'auto' : 'en';
 
-            console.log(`[Server Transcript Request]: ${url} (Platform: ${platform}, Engine: ${chosenEngine}, Speakers: ${wantSpeakers}, Lang: ${chosenLang}, Range: ${start || '00:00:00'} - ${end || (full ? 'Full' : 'Default')})`);
+            console.log(`[Server Transcript Request]: ${safeUrl} (Platform: ${platform}, Engine: ${chosenEngine}, Speakers: ${wantSpeakers}, Lang: ${chosenLang}, Range: ${safeStart || '00:00:00'} - ${safeEnd || (full ? 'Full' : 'Default')})`);
 
-            const rangeStartSec = start ? parseTimestampToSeconds(start) : 0;
-            const rangeEndSec = (end && String(end).toLowerCase() !== 'full') ? parseTimestampToSeconds(end) : 0;
+            const rangeStartSec = safeStart ? parseTimestampToSeconds(safeStart) : 0;
+            const rangeEndSec = (safeEnd && safeEnd.toLowerCase() !== 'full') ? parseTimestampToSeconds(safeEnd) : 0;
             const hasRange = Boolean(!full && rangeEndSec > rangeStartSec);
 
             let clientAborted = false;
@@ -2757,12 +3471,14 @@ const server = http.createServer((req, res) => {
             };
 
             const finishStream = (obj) => {
+                releaseTranscriptSlot();
                 if (clientAborted || res.writableEnded) return;
                 if (obj) writeEvent(obj);
                 res.end();
             };
 
             res.on('close', () => {
+                releaseTranscriptSlot();
                 if (!res.writableFinished) {
                     clientAborted = true;
                     if (activeChild && !activeChild.killed) {
@@ -2960,14 +3676,19 @@ const server = http.createServer((req, res) => {
                     eta: '~2s'
                 });
 
-                const cleanUrl = url.replace(/"/g, '\\"');
                 const subDir = path.join(DOWNLOADS_DIR, `.sub_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
                 fs.mkdirSync(subDir, { recursive: true });
                 const subOutTpl = path.join(subDir, 'sub').replace(/\\/g, '/');
                 const subLangFlag = chosenLang === 'auto' ? 'all' : 'en.*,en';
-                const cmd = `${getBaseYtdlpCmd(url)} --write-sub --write-auto-sub --sub-format vtt --sub-lang "${subLangFlag}" --skip-download -o "${subOutTpl}" "${cleanUrl}"`;
+                const subArgs = [
+                    ...getBaseYtdlpArgs(safeUrl),
+                    '--write-sub', '--write-auto-sub', '--sub-format', 'vtt',
+                    '--sub-lang', subLangFlag, '--skip-download',
+                    '-o', subOutTpl, '--', safeUrl
+                ];
+                const subUsedCookies = subArgs.includes('--cookies');
 
-                activeChild = exec(cmd, { maxBuffer: 1024 * 1024 * 15, windowsHide: true, timeout: 45000 }, (error, stdout, stderr) => {
+                activeChild = execFile('yt-dlp', subArgs, { shell: false, maxBuffer: 1024 * 1024 * 15, windowsHide: true, timeout: 45000 }, (error, stdout, stderr) => {
                     activeChild = null;
                     let subOut = '';
                     try {
@@ -2990,7 +3711,7 @@ const server = http.createServer((req, res) => {
                     if (hasSubtitleCues) {
                         const parsed = parseYouTubeVtt(subOut);
                         if (parsed.segments.length > 0) {
-                            if (cmd.includes('--cookies')) cookiesRejectedByYouTube = false;
+                            if (subUsedCookies) cookiesRejectedByYouTube = false;
                             console.log(`[Server YouTube Captions Extracted]: ${parsed.segments.length} lines (${parsed.speakerCount} speakers, cues=${parsed.hadSpeakerCues})`);
                             writeEvent({
                                 type: 'progress',
@@ -3018,7 +3739,7 @@ const server = http.createServer((req, res) => {
                     }
 
                     if (!hasSubtitleCues && /not a bot|Sign in to confirm|cookies are no longer valid/i.test(errOut)) {
-                        if (cmd.includes('--cookies')) cookiesRejectedByYouTube = true;
+                        if (subUsedCookies) cookiesRejectedByYouTube = true;
                         const lastErrLine = errOut.split(/[\r\n]+/).filter(Boolean).slice(-1)[0] || errOut.slice(0, 220);
                         console.warn(`[Server Transcript Bot Gate]: ${lastErrLine}`);
                         if (!fallbackToWhisper) {
@@ -3043,10 +3764,10 @@ const server = http.createServer((req, res) => {
             };
 
             function runWhisperTranscription({ fallbackToCaptions = false } = {}) {
-                console.log(`[Server Running Local Whisper AI]: ${url} (platform=${platform}, speakers=${wantSpeakers}, lang=${chosenLang})`);
-                const pyArgs = [path.join(__dirname, 'transcribe_whisper.py'), url, '--language', chosenLang];
-                if (start) pyArgs.push('--start', start);
-                if (end) pyArgs.push('--end', end);
+                console.log(`[Server Running Local Whisper AI]: ${safeUrl} (platform=${platform}, speakers=${wantSpeakers}, lang=${chosenLang})`);
+                const pyArgs = [path.join(__dirname, 'transcribe_whisper.py'), safeUrl, '--language', chosenLang];
+                if (safeStart) pyArgs.push('--start', safeStart);
+                if (safeEnd) pyArgs.push('--end', safeEnd);
                 if (full) pyArgs.push('--full');
                 if (!wantSpeakers) pyArgs.push('--no-speakers');
                 if (title && String(title).trim()) pyArgs.push('--title', String(title).trim().slice(0, 140));
@@ -3173,17 +3894,18 @@ const server = http.createServer((req, res) => {
     // API Title Fetching Endpoint
     if (pathname === '/api/fetch-title' && req.method === 'POST') {
         readJsonBody(req).then(({ url }) => {
-            if (!url) {
+            if (!url || !isSafePublicHttpUrl(String(url))) {
                 res.writeHead(400, { 'Content-Type': 'application/json' });
-                return res.end(JSON.stringify({ error: 'URL required' }));
+                return res.end(JSON.stringify({ error: 'Valid public http(s) URL required' }));
             }
 
-                console.log(`[Server Fetching Title]: ${url}`);
-                const isYouTube = url.toLowerCase().includes('youtube.com') || url.toLowerCase().includes('youtu.be');
+                const cleanTitleUrl = String(url).trim();
+                console.log(`[Server Fetching Title]: ${cleanTitleUrl}`);
+                const isYouTube = urlHostMatches(cleanTitleUrl, ['youtube.com', 'youtu.be']);
 
                 // For YouTube, use public oEmbed API first - instantaneous (20ms) and NEVER blocked by bot checks
                 if (isYouTube) {
-                    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
+                    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(cleanTitleUrl)}&format=json`;
                     fetchWithRedirects(oembedUrl)
                         .then(resp => {
                             if (resp.statusCode === 200 && resp.body) {
@@ -3205,14 +3927,17 @@ const server = http.createServer((req, res) => {
                 runYtdlpTitleFetch();
 
                 function runYtdlpTitleFetch() {
-                    const cleanUrl = url.replace(/"/g, '\\"');
-                    const cmd = `${getBaseYtdlpCmd(url)} --no-playlist --print title --no-warnings "${cleanUrl}"`;
-                    
-                    exec(cmd, { maxBuffer: 1024 * 1024 * 5, windowsHide: true, timeout: 30000 }, (error, stdout, stderr) => {
+                    const titleArgs = [
+                        ...getBaseYtdlpArgs(cleanTitleUrl),
+                        '--no-playlist', '--print', 'title', '--no-warnings',
+                        '--', cleanTitleUrl
+                    ];
+
+                    execFile('yt-dlp', titleArgs, { shell: false, maxBuffer: 1024 * 1024 * 5, windowsHide: true, timeout: 30000 }, (error, stdout, stderr) => {
                         if (error || !stdout || !stdout.trim()) {
                             const errDetail = (stderr || error?.message || 'No title returned').trim();
-                            if (url.toLowerCase().includes('kick.com') && /\/videos?\//i.test(url)) {
-                                return fetchKickPageMeta(url).then(meta => {
+                            if (urlHostMatches(cleanTitleUrl, ['kick.com']) && /\/videos?\//i.test(cleanTitleUrl)) {
+                                return fetchKickPageMeta(cleanTitleUrl).then(meta => {
                                     if (meta && meta.title) {
                                         console.log(`[Server Kick VOD Title Fetched via Page]: "${meta.title}"`);
                                         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -3270,8 +3995,15 @@ const server = http.createServer((req, res) => {
         }));
     }
 
-    // API Upload / Update Cookies Endpoint (Save new cookies or clear expired ones)
+    // API Upload / Update Cookies Endpoint (Admin-only on cloud: requires ULT_API_SECRET or localhost)
     if (pathname === '/api/upload-cookies' && req.method === 'POST') {
+        if (!isLocalClient(req) && !hasValidApiSecret(req)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({
+                success: false,
+                error: 'Unauthorized: Cookie management is restricted to server admins on cloud hosts (update YOUTUBE_COOKIES in Render or send X-API-Key).'
+            }));
+        }
         readJsonBody(req).then(({ cookies, action }) => {
             const cookiesPath = path.join(__dirname, 'cookies.txt');
             const resetYouTubeCookieCaches = () => {
@@ -3322,15 +4054,15 @@ const server = http.createServer((req, res) => {
 
     // API Select Folder Endpoint (Opens Native Windows Folder Dialog Box on Windows)
     if (pathname === '/api/select-folder' && req.method === 'POST') {
-        if (process.platform !== 'win32') {
+        if (process.platform !== 'win32' || !isLocalClient(req)) {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ success: false, isCloud: true, error: 'Cloud server mode' }));
         }
 
         console.log('[Server Opening Windows Folder Dialog...]');
-        const psCommand = `powershell -Command "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select Output Destination Folder'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }"`;
-        
-        exec(psCommand, { maxBuffer: 1024 * 1024 * 2, windowsHide: false, timeout: 60000 }, (error, stdout, stderr) => {
+        const psScript = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select Output Destination Folder'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }";
+
+        execFile('powershell', ['-NoProfile', '-Command', psScript], { shell: false, maxBuffer: 1024 * 1024 * 2, windowsHide: false, timeout: 60000 }, (error, stdout) => {
             if (error || !stdout || !stdout.trim()) {
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 return res.end(JSON.stringify({ success: false, error: 'Folder selection canceled or unavailable' }));
@@ -3345,15 +4077,15 @@ const server = http.createServer((req, res) => {
 
     // API Select File Endpoint (Opens Native Windows File Dialog Box on Windows)
     if (pathname === '/api/select-file' && req.method === 'POST') {
-        if (process.platform !== 'win32') {
+        if (process.platform !== 'win32' || !isLocalClient(req)) {
             res.writeHead(200, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({ success: false, isCloud: true, error: 'Cloud server mode' }));
         }
 
         console.log('[Server Opening Windows File Dialog...]');
-        const psCommand = `powershell -Command "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Filter = 'Media Files (*.mkv;*.mov;*.avi;*.webm;*.flv;*.mp4;*.wmv)|*.mkv;*.mov;*.avi;*.webm;*.flv;*.mp4;*.wmv|All Files (*.*)|*.*'; $f.Title = 'Select Video File to Convert'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.FileName }"`;
+        const psScript = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Filter = 'Media Files (*.mkv;*.mov;*.avi;*.webm;*.flv;*.mp4;*.wmv)|*.mkv;*.mov;*.avi;*.webm;*.flv;*.mp4;*.wmv|All Files (*.*)|*.*'; $f.Title = 'Select Video File to Convert'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.FileName }";
 
-        exec(psCommand, { maxBuffer: 1024 * 1024 * 2, windowsHide: false, timeout: 60000 }, (error, stdout, stderr) => {
+        execFile('powershell', ['-NoProfile', '-Command', psScript], { shell: false, maxBuffer: 1024 * 1024 * 2, windowsHide: false, timeout: 60000 }, (error, stdout) => {
             if (error || !stdout || !stdout.trim()) {
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 return res.end(JSON.stringify({ success: false, error: 'File selection canceled or unavailable' }));
