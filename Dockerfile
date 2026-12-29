@@ -37,6 +37,16 @@ RUN curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-
     && chmod a+rx /usr/local/bin/yt-dlp \
     && /usr/local/bin/yt-dlp --version
 
+# Install userspace Cloudflare WARP tools (wgcf + wireproxy) — runs without root/NET_ADMIN/TUN on Render
+RUN ARCH="$(dpkg --print-architecture)" \
+    && curl -fsSL "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_${ARCH}" -o /usr/local/bin/wgcf \
+    && chmod a+rx /usr/local/bin/wgcf \
+    && curl -fsSL "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_${ARCH}.tar.gz" -o /tmp/wireproxy.tar.gz \
+    && tar -xzf /tmp/wireproxy.tar.gz -C /usr/local/bin wireproxy \
+    && chmod a+rx /usr/local/bin/wireproxy \
+    && rm -f /tmp/wireproxy.tar.gz \
+    && /usr/local/bin/wireproxy --version
+
 # Copy application files
 COPY . .
 

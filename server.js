@@ -1,5 +1,7 @@
 const http = require('http');
 const https = require('https');
+const tls = require('tls');
+const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
@@ -287,6 +289,423 @@ function detectGpuEncoderOnce() {
 // Kick off non-blocking GPU probe right on startup
 detectGpuEncoderOnce();
 
+// --- Userspace Cloudflare WARP Proxy Manager (wgcf + wireproxy — zero root/NET_ADMIN/TUN required on Render) ---
+const WARP_DIR = path.join(os.tmpdir(), 'ult-warp');
+const WARP_SOCKS_PORT = 1080;
+const WARP_HTTP_PORT = 8118;
+const WARP_HTTP_URL = `http://127.0.0.1:${WARP_HTTP_PORT}`;
+const WARP_SOCKS_URL = `socks5h://127.0.0.1:${WARP_SOCKS_PORT}`;
+let warpChildProc = null;
+let warpRestartAttempts = 0;
+let warpInitPromise = null;
+let warpShuttingDown = false;
+
+const warpState = {
+    enabled: false,
+    active: false,
+    mode: 'disabled', // 'disabled' | 'starting' | 'cloudflare-warp' | 'custom-proxy' | 'unavailable'
+    ytdlpProxy: '',
+    httpProxy: '',
+    exitIp: '',
+    colo: '',
+    lastError: ''
+};
+
+function getYouTubeProxyConfig() {
+    if (!warpState.active) {
+        return { active: false, ytdlpProxy: '', httpProxy: '', mode: warpState.mode };
+    }
+    return {
+        active: true,
+        ytdlpProxy: warpState.ytdlpProxy,
+        httpProxy: warpState.httpProxy,
+        mode: warpState.mode
+    };
+}
+
+// Zero-dependency HTTPS client over HTTP CONNECT proxy (works with wireproxy [http] & standard HTTP proxies)
+function httpsRequestThroughHttpProxy(targetUrl, {
+    method = 'GET',
+    headers = {},
+    body = null,
+    timeoutMs = 10000,
+    maxRedirects = 4,
+    proxyUrl = ''
+} = {}) {
+    return new Promise((resolve, reject) => {
+        if (!proxyUrl) return reject(new Error('Missing proxyUrl'));
+        let parsedTarget, parsedProxy;
+        try {
+            parsedTarget = new URL(targetUrl);
+            parsedProxy = new URL(proxyUrl);
+        } catch (e) {
+            return reject(new Error(`Invalid URL or proxyUrl: ${e.message}`));
+        }
+        if (parsedTarget.protocol !== 'https:') {
+            return reject(new Error('CONNECT proxy helper requires an https:// target URL'));
+        }
+
+        const targetHost = parsedTarget.hostname;
+        const targetPort = parseInt(parsedTarget.port, 10) || 443;
+        const proxyHost = parsedProxy.hostname;
+        const proxyPort = parseInt(parsedProxy.port, 10) || 8080;
+
+        let settled = false;
+        let connectReq = null;
+        let tlsSocket = null;
+        let innerReq = null;
+
+        const cleanup = () => {
+            try { if (innerReq) innerReq.destroy(); } catch (e) {}
+            try { if (tlsSocket) tlsSocket.destroy(); } catch (e) {}
+            try { if (connectReq) connectReq.destroy(); } catch (e) {}
+        };
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            cleanup();
+            reject(err);
+        };
+        const done = (val) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(val);
+        };
+
+        const timer = setTimeout(() => fail(new Error(`Proxied HTTPS timeout (${timeoutMs}ms)`)), timeoutMs);
+
+        const connectHeaders = { Host: `${targetHost}:${targetPort}` };
+        if (parsedProxy.username || parsedProxy.password) {
+            const creds = Buffer.from(`${decodeURIComponent(parsedProxy.username)}:${decodeURIComponent(parsedProxy.password)}`).toString('base64');
+            connectHeaders['Proxy-Authorization'] = `Basic ${creds}`;
+        }
+
+        connectReq = http.request({
+            host: proxyHost,
+            port: proxyPort,
+            method: 'CONNECT',
+            path: `${targetHost}:${targetPort}`,
+            headers: connectHeaders
+        });
+
+        connectReq.on('error', (err) => fail(new Error(`Proxy CONNECT error: ${err.message}`)));
+        connectReq.on('connect', (proxyRes, socket) => {
+            if (proxyRes.statusCode !== 200) {
+                socket.destroy();
+                return fail(new Error(`Proxy CONNECT rejected with HTTP ${proxyRes.statusCode}`));
+            }
+            tlsSocket = tls.connect({ socket, servername: targetHost });
+            tlsSocket.on('error', (err) => fail(new Error(`Proxied TLS error: ${err.message}`)));
+
+            const bodyBuf = body == null ? null : (Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8'));
+            const reqHeaders = {
+                'Accept-Encoding': 'gzip, deflate, br',
+                ...headers,
+                Host: parsedTarget.host
+            };
+            if (bodyBuf && !reqHeaders['Content-Length'] && !reqHeaders['content-length']) {
+                reqHeaders['Content-Length'] = String(bodyBuf.length);
+            }
+
+            innerReq = https.request({
+                hostname: targetHost,
+                port: targetPort,
+                path: `${parsedTarget.pathname}${parsedTarget.search}`,
+                method,
+                headers: reqHeaders,
+                createConnection: () => tlsSocket
+            }, (res) => {
+                const status = res.statusCode || 0;
+                if (status >= 300 && status < 400 && res.headers.location && maxRedirects > 0) {
+                    res.resume();
+                    const nextUrl = new URL(res.headers.location, targetUrl).toString();
+                    clearTimeout(timer);
+                    settled = true;
+                    httpsRequestThroughHttpProxy(nextUrl, {
+                        method: status === 303 ? 'GET' : method,
+                        headers,
+                        body: status === 303 ? null : body,
+                        timeoutMs,
+                        maxRedirects: maxRedirects - 1,
+                        proxyUrl
+                    }).then(resolve).catch(reject);
+                    return;
+                }
+
+                const chunks = [];
+                res.on('data', (c) => chunks.push(c));
+                res.on('end', () => {
+                    let rawBuf = Buffer.concat(chunks);
+                    const enc = String(res.headers['content-encoding'] || '').toLowerCase();
+                    try {
+                        if (enc.includes('gzip')) rawBuf = zlib.gunzipSync(rawBuf);
+                        else if (enc.includes('br')) rawBuf = zlib.brotliDecompressSync(rawBuf);
+                        else if (enc.includes('deflate')) rawBuf = zlib.inflateSync(rawBuf);
+                    } catch (decompErr) {}
+                    const text = rawBuf.toString('utf8');
+                    done({
+                        ok: status >= 200 && status < 300,
+                        status,
+                        url: targetUrl,
+                        headers: res.headers,
+                        buffer: rawBuf,
+                        text: async () => text,
+                        json: async () => JSON.parse(text),
+                        viaProxy: true
+                    });
+                });
+            });
+            innerReq.on('error', (err) => fail(new Error(`Proxied HTTPS request error: ${err.message}`)));
+            if (bodyBuf) innerReq.write(bodyBuf);
+            innerReq.end();
+        });
+        connectReq.end();
+    });
+}
+
+async function probeWarpProxyHealth(httpProxyUrl, timeoutMs = 6000) {
+    const res = await httpsRequestThroughHttpProxy('https://www.cloudflare.com/cdn-cgi/trace', {
+        method: 'GET',
+        headers: { 'User-Agent': CHROME_UA },
+        timeoutMs,
+        proxyUrl: httpProxyUrl
+    });
+    if (!res.ok) throw new Error(`Cloudflare trace returned HTTP ${res.status}`);
+    const txt = await res.text();
+    const map = {};
+    for (const line of txt.split(/\r?\n/)) {
+        const idx = line.indexOf('=');
+        if (idx > 0) map[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    }
+    return {
+        warpOn: map.warp === 'on' || map.warp === 'plus',
+        warpMode: map.warp || 'off',
+        ip: map.ip || '',
+        colo: map.colo || ''
+    };
+}
+
+function spawnWireproxyProcess(confPath) {
+    if (warpShuttingDown) return;
+    try {
+        if (warpChildProc && !warpChildProc.killed) {
+            warpChildProc.kill('SIGTERM');
+        }
+    } catch (e) {}
+
+    const child = spawn('/usr/local/bin/wireproxy', ['-c', confPath, '-s'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true
+    });
+    warpChildProc = child;
+
+    let lastStderr = '';
+    child.stderr.on('data', (d) => {
+        const line = d.toString().trim();
+        if (line) lastStderr = line.slice(-220);
+    });
+
+    child.on('exit', (code, signal) => {
+        if (warpChildProc === child) warpChildProc = null;
+        if (warpShuttingDown) return;
+        warpState.active = false;
+        warpState.lastError = lastStderr || `wireproxy exited (code=${code}, signal=${signal})`;
+        console.warn(`[WARP] wireproxy stopped unexpectedly (${warpState.lastError})`);
+        if (warpRestartAttempts < 5) {
+            warpRestartAttempts += 1;
+            const delayMs = warpRestartAttempts * 3000;
+            setTimeout(async () => {
+                if (warpShuttingDown) return;
+                spawnWireproxyProcess(confPath);
+                await new Promise(r => setTimeout(r, 2000));
+                try {
+                    const probe = await probeWarpProxyHealth(WARP_HTTP_URL, 6000);
+                    if (probe.warpOn) {
+                        warpState.active = true;
+                        warpState.exitIp = probe.ip;
+                        warpState.colo = probe.colo;
+                        warpState.lastError = '';
+                        console.log(`[WARP] Reconnected! Exit IP: ${probe.ip} (colo: ${probe.colo}, warp=${probe.warpMode})`);
+                    }
+                } catch (e) {}
+            }, delayMs);
+        }
+    });
+}
+
+function initWarpProxyOnce() {
+    if (warpInitPromise) return warpInitPromise;
+    warpInitPromise = (async () => {
+        // 1. Optional custom proxy override via YOUTUBE_PROXY env var (works on Render or local)
+        const customProxy = String(process.env.YOUTUBE_PROXY || '').trim();
+        if (customProxy) {
+            const isHttpProxy = /^https?:\/\//i.test(customProxy);
+            warpState.enabled = true;
+            warpState.active = true;
+            warpState.mode = 'custom-proxy';
+            warpState.ytdlpProxy = customProxy;
+            warpState.httpProxy = isHttpProxy ? customProxy : '';
+            console.log(`[WARP] Using custom YOUTUBE_PROXY (${customProxy.replace(/\/\/[^@]+@/, '//***@')}) for YouTube traffic.`);
+            return warpState;
+        }
+
+        // 2. Auto-enable Cloudflare WARP via wgcf + wireproxy on Linux cloud (Render) or when ULT_ENABLE_WARP=1
+        const shouldEnable = (IS_CLOUD || process.env.ULT_ENABLE_WARP === '1') && process.env.ULT_DISABLE_WARP !== '1';
+        if (!shouldEnable) {
+            warpState.mode = 'disabled';
+            return warpState;
+        }
+
+        const hasWgcf = fs.existsSync('/usr/local/bin/wgcf');
+        const hasWireproxy = fs.existsSync('/usr/local/bin/wireproxy');
+        if (!hasWgcf || !hasWireproxy) {
+            warpState.mode = 'unavailable';
+            warpState.lastError = 'wgcf/wireproxy binaries not installed';
+            console.log('[WARP] wgcf/wireproxy not found in /usr/local/bin — running direct.');
+            return warpState;
+        }
+
+        warpState.enabled = true;
+        warpState.mode = 'starting';
+        try {
+            if (!fs.existsSync(WARP_DIR)) fs.mkdirSync(WARP_DIR, { recursive: true });
+            const profilePath = path.join(WARP_DIR, 'wgcf-profile.conf');
+            const wireproxyConfPath = path.join(WARP_DIR, 'wireproxy.conf');
+
+            const envWgConfig = String(process.env.WARP_WG_CONFIG || '').trim();
+            if (envWgConfig && envWgConfig.includes('[Interface]') && envWgConfig.includes('[Peer]')) {
+                const normalizedWg = envWgConfig.includes('\\n') ? envWgConfig.replace(/\\n/g, '\n') : envWgConfig;
+                fs.writeFileSync(profilePath, normalizedWg, { encoding: 'utf8', mode: 0o600 });
+                console.log('[WARP] Loaded WireGuard profile from WARP_WG_CONFIG env var.');
+            } else if (!fs.existsSync(profilePath)) {
+                console.log('[WARP] Registering free Cloudflare WARP profile via wgcf...');
+                const accountFile = path.join(WARP_DIR, 'wgcf-account.toml');
+                if (!fs.existsSync(accountFile)) {
+                    await execFileAsync('/usr/local/bin/wgcf', ['register', '--accept-tos'], {
+                        cwd: WARP_DIR,
+                        timeout: 20000,
+                        windowsHide: true
+                    });
+                }
+                await execFileAsync('/usr/local/bin/wgcf', ['generate', '--keepalive=25'], {
+                    cwd: WARP_DIR,
+                    timeout: 15000,
+                    windowsHide: true
+                });
+            }
+
+            if (!fs.existsSync(profilePath)) {
+                throw new Error('wgcf did not generate wgcf-profile.conf');
+            }
+
+            const wpConf = [
+                `WGConfig = ${profilePath}`,
+                '',
+                '[Resolve]',
+                'ResolveStrategy = ipv4',
+                '',
+                '[Socks5]',
+                `BindAddress = 127.0.0.1:${WARP_SOCKS_PORT}`,
+                '',
+                '[http]',
+                `BindAddress = 127.0.0.1:${WARP_HTTP_PORT}`,
+                ''
+            ].join('\n');
+            fs.writeFileSync(wireproxyConfPath, wpConf, { encoding: 'utf8', mode: 0o600 });
+
+            spawnWireproxyProcess(wireproxyConfPath);
+
+            // Verify WireGuard handshake & WARP tunnel connectivity (up to 4 attempts)
+            let lastProbeErr = '';
+            for (let attempt = 1; attempt <= 4; attempt++) {
+                await new Promise(r => setTimeout(r, attempt === 1 ? 1800 : 1600));
+                try {
+                    const probe = await probeWarpProxyHealth(WARP_HTTP_URL, 6000);
+                    if (probe.warpOn) {
+                        warpState.active = true;
+                        warpState.mode = 'cloudflare-warp';
+                        // Use HTTP CONNECT proxy for both yt-dlp and ffmpeg so yt-dlp's internal ffmpeg (--download-sections) shares the same WARP exit IP
+                        warpState.ytdlpProxy = WARP_HTTP_URL;
+                        warpState.httpProxy = WARP_HTTP_URL;
+                        warpState.exitIp = probe.ip;
+                        warpState.colo = probe.colo;
+                        warpState.lastError = '';
+                        console.log(`[WARP] Cloudflare WARP tunnel active! Exit IP: ${probe.ip} (colo: ${probe.colo}, warp=${probe.warpMode})`);
+                        return warpState;
+                    }
+                    lastProbeErr = `Cloudflare trace reported warp=${probe.warpMode}`;
+                } catch (probeErr) {
+                    lastProbeErr = probeErr.message;
+                }
+            }
+            throw new Error(lastProbeErr || 'WARP tunnel probe failed');
+        } catch (err) {
+            warpState.active = false;
+            warpState.mode = 'unavailable';
+            warpState.lastError = err.message || 'WARP startup failed';
+            console.warn(`[WARP] Could not start Cloudflare WARP tunnel (${warpState.lastError}) — continuing direct.`);
+            return warpState;
+        }
+    })();
+    return warpInitPromise;
+}
+
+async function awaitWarpReady(maxWaitMs = 5500) {
+    if (!warpInitPromise || warpState.active || warpState.mode === 'disabled' || warpState.mode === 'unavailable') {
+        return warpState;
+    }
+    try {
+        await Promise.race([
+            warpInitPromise,
+            new Promise(r => setTimeout(r, maxWaitMs))
+        ]);
+    } catch (e) {}
+    return warpState;
+}
+
+// Unified YouTube HTTPS fetch that automatically routes through Cloudflare WARP when active
+async function ytFetch(targetUrl, { method = 'GET', headers = {}, body = null, timeoutMs = 8000 } = {}) {
+    await awaitWarpReady(4500);
+    const proxyCfg = getYouTubeProxyConfig();
+    if (proxyCfg.active && proxyCfg.httpProxy && targetUrl.startsWith('https://')) {
+        try {
+            return await httpsRequestThroughHttpProxy(targetUrl, {
+                method,
+                headers,
+                body,
+                timeoutMs,
+                proxyUrl: proxyCfg.httpProxy
+            });
+        } catch (proxyErr) {
+            console.warn(`[WARP ytFetch Fallback] ${proxyErr.message} — retrying direct`);
+        }
+    }
+    const resp = await fetch(targetUrl, {
+        method,
+        headers,
+        body,
+        redirect: 'follow',
+        signal: AbortSignal.timeout(timeoutMs)
+    });
+    resp.viaProxy = false;
+    return resp;
+}
+
+// Clean up wireproxy subprocess on shutdown
+for (const sig of ['SIGTERM', 'SIGINT']) {
+    process.on(sig, () => {
+        warpShuttingDown = true;
+        try {
+            if (warpChildProc && !warpChildProc.killed) warpChildProc.kill('SIGTERM');
+        } catch (e) {}
+    });
+}
+
+// Kick off non-blocking Cloudflare WARP bootstrap right on startup (cloud only)
+initWarpProxyOnce();
+
 // Initialize cookies on startup once from environment variable if cookies.txt does not exist
 const initialCookiesPath = path.join(__dirname, 'cookies.txt');
 if (process.env.YOUTUBE_COOKIES && !fs.existsSync(initialCookiesPath)) {
@@ -350,6 +769,10 @@ function getBaseYtdlpArgs(url = '', { includeCookies = true } = {}) {
         args.push('--impersonate', 'Chrome');
     }
     if (isYouTube) {
+        const ytProxy = getYouTubeProxyConfig();
+        if (ytProxy.active && ytProxy.ytdlpProxy) {
+            args.push('--proxy', ytProxy.ytdlpProxy);
+        }
         args.push(
             '--force-ipv4',
             '--user-agent', CHROME_UA,
@@ -651,6 +1074,10 @@ function buildValidatedYtdlpStep(tokens, { jobDir, isolateJob, includeCookies = 
     serverPrefix.push('--js-runtimes', YTDLP_JS_RUNTIME);
     if (cookiesPath) serverPrefix.push('--cookies', cookiesPath);
     if (isYT) {
+        const ytProxy = getYouTubeProxyConfig();
+        if (ytProxy.active && ytProxy.ytdlpProxy) {
+            serverPrefix.push('--proxy', ytProxy.ytdlpProxy);
+        }
         if (!userFlags.includes('--force-ipv4')) serverPrefix.push('--force-ipv4');
         serverPrefix.push('--user-agent', CHROME_UA);
         if (!userFlags.includes('--concurrent-fragments')) serverPrefix.push('--concurrent-fragments', '5');
@@ -1302,6 +1729,7 @@ async function resolveFastPreviewStreamUrl(rawUrl) {
 
     // 3. YouTube (reuse ytStreamCache or fast cookieless InnerTube IOS_PRODUCER first)
     if (urlHostMatches(cleanUrl, ['youtube.com', 'youtu.be'])) {
+        await awaitWarpReady(5000);
         const ytId = extractYouTubeVideoId(cleanUrl);
         if (ytId) {
             const cachedYt = ytStreamCache.get(ytId);
@@ -1314,6 +1742,7 @@ async function resolveFastPreviewStreamUrl(rawUrl) {
                     url: directYt.url,
                     userAgent: directYt.userAgent,
                     height: directYt.height,
+                    viaProxy: Boolean(directYt.viaProxy),
                     sourceTag: 'innertube-direct',
                     expires: Date.now() + 5 * 60 * 1000
                 }, 40);
@@ -1685,10 +2114,10 @@ async function fetchYouTubePageText(targetUrl, timeoutMs = 10000, { useCookies =
         const ck = getYouTubeCookieHeader();
         if (ck) headers.Cookie = `${YT_HTML_HEADERS.Cookie}; ${ck}`;
     }
-    const resp = await fetch(targetUrl, {
+    const resp = await ytFetch(targetUrl, {
+        method: 'GET',
         headers,
-        redirect: 'follow',
-        signal: AbortSignal.timeout(timeoutMs)
+        timeoutMs
     });
     const text = await resp.text();
     return { status: resp.status, ok: resp.ok, url: resp.url || targetUrl, text };
@@ -1928,11 +2357,11 @@ async function extractYouTubeVideoHtmlMeta(videoUrlOrId) {
                 'Referer': `https://www.youtube.com/watch?v=${vid}`
             };
             if (ytCookieHdr) headers.Cookie = `${YT_HTML_HEADERS.Cookie}; ${ytCookieHdr}`;
-            const ir = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+            const ir = await ytFetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
                 method: 'POST',
                 headers,
                 body: JSON.stringify({ videoId: vid, context: { client: clientCtx } }),
-                signal: AbortSignal.timeout(6500)
+                timeoutMs: 6500
             });
             if (ir.ok) {
                 const j = await ir.json();
@@ -2279,7 +2708,7 @@ async function fetchYouTubeDirectStreamViaInnerTube(videoId, { maxHeight = 1080,
                 }
             }
         };
-        const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        const resp = await ytFetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -2289,7 +2718,7 @@ async function fetchYouTubeDirectStreamViaInnerTube(videoId, { maxHeight = 1080,
                 'Accept-Language': 'en-US,en;q=0.9'
             },
             body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(7000)
+            timeoutMs: 8000
         });
         if (!resp.ok) return null;
         const data = await resp.json();
@@ -2329,6 +2758,7 @@ async function fetchYouTubeDirectStreamViaInnerTube(videoId, { maxHeight = 1080,
             width: chosen.width || 0,
             height: chosen.height || 0,
             itag: chosen.itag || 0,
+            viaProxy: Boolean(resp.viaProxy),
             client: 'IOS_PRODUCER'
         };
     } catch (e) {
@@ -2351,8 +2781,10 @@ async function getYouTubeStoryboard(videoId, { skipYtdlp = false } = {}) {
     if (!skipYtdlp) {
         try {
             const clients = getYtdlpExtractorClients(hasCookies);
+            const ytProxy = getYouTubeProxyConfig();
             const args = [
                 ...(hasCookies ? ['--cookies', cookiesPath] : []),
+                ...(ytProxy.active && ytProxy.ytdlpProxy ? ['--proxy', ytProxy.ytdlpProxy] : []),
                 '--dump-json', '--skip-download', '--force-ipv4', '--no-warnings',
                 '--js-runtimes', YTDLP_JS_RUNTIME,
                 '--extractor-args', `youtube:player_client=${clients}`,
@@ -2403,11 +2835,11 @@ async function getYouTubeStoryboard(videoId, { skipYtdlp = false } = {}) {
     ];
     for (const bodyObj of sbInnerTubePayloads) {
         try {
-            const ir = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+            const ir = await ytFetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'User-Agent': CHROME_UA, 'Accept-Language': 'en-US,en;q=0.9' },
                 body: JSON.stringify(bodyObj),
-                signal: AbortSignal.timeout(5500)
+                timeoutMs: 6000
             });
             if (ir.ok) {
                 const j = await ir.json();
@@ -2428,8 +2860,8 @@ async function getYouTubeStoryboard(videoId, { skipYtdlp = false } = {}) {
 
     for (const pageUrl of [`https://www.youtube.com/watch?v=${videoId}`, `https://www.youtube.com/embed/${videoId}`]) {
         try {
-            const resp = await fetchWithRedirects(pageUrl, { 'Cookie': combinedCookie });
-            const html = resp?.body || '';
+            const resp = await ytFetch(pageUrl, { method: 'GET', headers: { 'User-Agent': CHROME_UA, 'Cookie': combinedCookie }, timeoutMs: 7000 });
+            const html = resp?.ok ? await resp.text() : '';
             let specMatch = html.match(/"spec":\s*"([^"]+)"/);
             if (!specMatch) {
                 const unescaped = html.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
@@ -2487,9 +2919,17 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
         };
         const tsFormatted = formatSeconds(targetSeconds);
 
-        const runFfmpegExtractFromStream = async (streamUrl, streamUa, sourceTag, qualityLabel) => {
+        await awaitWarpReady(5500);
+        const ytProxyCfg = getYouTubeProxyConfig();
+
+        const runFfmpegExtractFromStream = async (streamUrl, streamUa, sourceTag, qualityLabel, useProxy = false) => {
+            const proxyArg = useProxy && ytProxyCfg.active && ytProxyCfg.httpProxy
+                ? ['-http_proxy', ytProxyCfg.httpProxy]
+                : [];
             const ffArgs = [
-                '-y', '-user_agent', streamUa || CHROME_UA,
+                '-y',
+                ...proxyArg,
+                '-user_agent', streamUa || CHROME_UA,
                 '-ss', tsFormatted, '-i', streamUrl,
                 '-vf', `${aspectSafeScale},unsharp=5:5:0.8:5:5:0.0`,
                 ...ffmpegOutArgs
@@ -2520,9 +2960,9 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
             try {
                 console.log(`[Frame Extract] Using cached stream URL for ${videoId} at ${tsFormatted}...`);
                 const label = cachedStream.sourceTag === 'innertube-direct'
-                    ? `Direct HD Stream (No Cookies · ${cachedStream.height ? `${cachedStream.height}p ` : ''}${outExt.toUpperCase()})`
-                    : `Direct Video Stream (${outExt.toUpperCase()})`;
-                return await runFfmpegExtractFromStream(cachedStream.url, cachedStream.userAgent, cachedStream.sourceTag || 'direct-stream', label);
+                    ? `Direct HD Stream (${cachedStream.viaProxy ? 'WARP · ' : ''}No Cookies · ${cachedStream.height ? `${cachedStream.height}p ` : ''}${outExt.toUpperCase()})`
+                    : `Direct Video Stream (${cachedStream.viaProxy ? 'WARP · ' : ''}${outExt.toUpperCase()})`;
+                return await runFfmpegExtractFromStream(cachedStream.url, cachedStream.userAgent, cachedStream.sourceTag || 'direct-stream', label, Boolean(cachedStream.viaProxy));
             } catch (cacheErr) {
                 ytStreamCache.delete(videoId);
                 console.warn(`[Frame Extract Notice]: Cached stream URL failed (${cacheErr.message}). Re-resolving...`);
@@ -2533,11 +2973,12 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
         try {
             const directYt = await fetchYouTubeDirectStreamViaInnerTube(videoId, { maxHeight: 1080, needAudio: false });
             if (directYt && directYt.url) {
-                console.log(`[Frame Extract] InnerTube IOS_PRODUCER resolved ${directYt.width}x${directYt.height} MP4 (itag ${directYt.itag}) for ${videoId} at ${tsFormatted}...`);
+                console.log(`[Frame Extract] InnerTube IOS_PRODUCER resolved ${directYt.width}x${directYt.height} MP4 (itag ${directYt.itag}, viaProxy=${directYt.viaProxy}) for ${videoId} at ${tsFormatted}...`);
                 setBoundedCache(ytStreamCache, videoId, {
                     url: directYt.url,
                     userAgent: directYt.userAgent,
                     height: directYt.height,
+                    viaProxy: Boolean(directYt.viaProxy),
                     sourceTag: 'innertube-direct',
                     expires: Date.now() + 5 * 60 * 1000
                 }, 40);
@@ -2545,7 +2986,8 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
                     directYt.url,
                     directYt.userAgent,
                     'innertube-direct',
-                    `Direct HD Stream (No Cookies · ${directYt.height || 1080}p ${outExt.toUpperCase()})`
+                    `Direct HD Stream (${directYt.viaProxy ? 'WARP · ' : ''}No Cookies · ${directYt.height || 1080}p ${outExt.toUpperCase()})`,
+                    Boolean(directYt.viaProxy)
                 );
             }
         } catch (itErr) {
@@ -2556,6 +2998,7 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
         // Stage 2: yt-dlp -g with 2026.12 modern clients & video-only-friendly MP4 format selector
         try {
             let streamUrl = '';
+            let streamViaProxy = false;
             console.log(`[Frame Extract] Attempting async yt-dlp stream extraction for ${videoId} at ${tsFormatted}...`);
             const ytdlpBin = fs.existsSync('/usr/local/bin/yt-dlp') ? '/usr/local/bin/yt-dlp' : 'yt-dlp';
             // Try cookieless modern clients first so user cookies aren't needlessly exposed; fall back to cookies if available
@@ -2568,8 +3011,10 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
 
             for (const att of attempts) {
                 try {
+                    const useYtdlpProxy = Boolean(ytProxyCfg.active && ytProxyCfg.ytdlpProxy);
                     const args = [
                         ...(att.useCookies ? ['--cookies', cookiesPath] : []),
+                        ...(useYtdlpProxy ? ['--proxy', ytProxyCfg.ytdlpProxy] : []),
                         '-g', '-f', 'bestvideo[ext=mp4][vcodec^=avc][height<=1080]/bestvideo[height<=1080]/best[height<=1080]/18/best',
                         '--force-ipv4', '--no-warnings', '--js-runtimes', YTDLP_JS_RUNTIME,
                         '--extractor-args', `youtube:player_client=${att.clients}`,
@@ -2579,10 +3024,12 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
                     const matched = (stdout || '').trim().match(/https?:\/\/[^\r\n]+/);
                     if (matched && matched[0]) {
                         streamUrl = matched[0];
+                        streamViaProxy = useYtdlpProxy;
                         if (att.useCookies) cookiesRejectedByYouTube = false;
                         setBoundedCache(ytStreamCache, videoId, {
                             url: streamUrl,
                             userAgent: CHROME_UA,
+                            viaProxy: streamViaProxy,
                             sourceTag: 'direct-stream',
                             expires: Date.now() + 5 * 60 * 1000
                         }, 40);
@@ -2604,7 +3051,13 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
 
             if (streamUrl && streamUrl.startsWith('http')) {
                 console.log(`[Frame Extract] Extracting ${outExt.toUpperCase()} frame at ${tsFormatted}...`);
-                return await runFfmpegExtractFromStream(streamUrl, CHROME_UA, 'direct-stream', `Direct Video Stream (${outExt.toUpperCase()})`);
+                return await runFfmpegExtractFromStream(
+                    streamUrl,
+                    CHROME_UA,
+                    'direct-stream',
+                    `Direct Video Stream (${streamViaProxy ? 'WARP · ' : ''}${outExt.toUpperCase()})`,
+                    streamViaProxy
+                );
             }
         } catch (streamErr) {
             ytStreamCache.delete(videoId);
@@ -2796,6 +3249,14 @@ const server = http.createServer((req, res) => {
                 server: 'ULTDownloader Backend',
                 uptime: process.uptime(),
                 groqConfigured: Boolean(process.env.GROQ_API_KEY),
+                warp: {
+                    enabled: warpState.enabled,
+                    active: warpState.active,
+                    mode: warpState.mode,
+                    colo: warpState.colo || '',
+                    exitIp: warpState.exitIp ? warpState.exitIp.replace(/\.\d+$/, '.x') : '',
+                    lastError: warpState.active ? '' : warpState.lastError
+                },
                 gpuEncoder: {
                     available: gpu.available,
                     codec: gpu.codec,
@@ -2810,6 +3271,7 @@ const server = http.createServer((req, res) => {
                 server: 'ULTDownloader Backend',
                 uptime: process.uptime(),
                 groqConfigured: Boolean(process.env.GROQ_API_KEY),
+                warp: { enabled: warpState.enabled, active: warpState.active, mode: warpState.mode },
                 gpuEncoder: { available: false, codec: 'libx264', label: 'CPU (libx264)', shortLabel: 'CPU x264' }
             }));
         });
@@ -2901,6 +3363,11 @@ const server = http.createServer((req, res) => {
                 const streamUrl = await resolveFastPreviewStreamUrl(url);
                 if (aborted) return;
 
+                const isYtEmote = urlHostMatches(String(url), ['youtube.com', 'youtu.be']);
+                const emoteYtProxy = isYtEmote ? getYouTubeProxyConfig() : { active: false, httpProxy: '' };
+                const emoteFfProxyArgs = emoteYtProxy.active && emoteYtProxy.httpProxy ? ['-http_proxy', emoteYtProxy.httpProxy] : [];
+                const emoteUa = isYtEmote ? (ytStreamCache.get(extractYouTubeVideoId(url))?.userAgent || CHROME_UA) : CHROME_UA;
+
                 const vfParts = [];
                 if (cropFilter) vfParts.push(cropFilter);
                 vfParts.push("scale='min(640,iw)':-2");
@@ -2922,7 +3389,8 @@ const server = http.createServer((req, res) => {
                     await new Promise((resolve, reject) => {
                         const ffArgs = [
                             '-y', '-loglevel', 'error',
-                            '-user_agent', CHROME_UA,
+                            ...emoteFfProxyArgs,
+                            '-user_agent', emoteUa,
                             '-ss', formatSecHHMMSS(startSec),
                             '-t', String(spanSec),
                             '-i', streamUrl,
@@ -3025,7 +3493,8 @@ const server = http.createServer((req, res) => {
                                 const frameBuf = await new Promise((resolve, reject) => {
                                     const ffArgs = [
                                         '-y', '-loglevel', 'error',
-                                        '-user_agent', CHROME_UA,
+                                        ...emoteFfProxyArgs,
+                                        '-user_agent', emoteUa,
                                         '-ss', formatSecHHMMSS(ts),
                                         '-i', streamUrl,
                                         '-vf', vfStr,
@@ -3107,6 +3576,10 @@ const server = http.createServer((req, res) => {
             activeExecJobs += 1;
             try {
                 const streamUrl = await resolveFastPreviewStreamUrl(url);
+                const isYtAnim = urlHostMatches(String(url), ['youtube.com', 'youtu.be']);
+                const animYtProxy = isYtAnim ? getYouTubeProxyConfig() : { active: false, httpProxy: '' };
+                const animFfProxyArgs = animYtProxy.active && animYtProxy.httpProxy ? ['-http_proxy', animYtProxy.httpProxy] : [];
+                const animUa = isYtAnim ? (ytStreamCache.get(extractYouTubeVideoId(url))?.userAgent || CHROME_UA) : CHROME_UA;
                 const filters = [];
                 const camCrop = getCamRegionCropFilter(camRegion);
                 if (camCrop) filters.push(camCrop);
@@ -3126,7 +3599,8 @@ const server = http.createServer((req, res) => {
                     filters.push(`fps=16,scale=${targetSize}:${targetSize}:flags=lanczos`);
                     ffArgs = [
                         '-y', '-loglevel', 'error',
-                        '-user_agent', CHROME_UA,
+                        ...animFfProxyArgs,
+                        '-user_agent', animUa,
                         '-ss', startSec.toFixed(2),
                         '-t', dur.toFixed(2),
                         '-i', streamUrl,
@@ -3139,7 +3613,8 @@ const server = http.createServer((req, res) => {
                     const gifComplex = `${baseChain},split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3`;
                     ffArgs = [
                         '-y', '-loglevel', 'error',
-                        '-user_agent', CHROME_UA,
+                        ...animFfProxyArgs,
+                        '-user_agent', animUa,
                         '-ss', startSec.toFixed(2),
                         '-t', dur.toFixed(2),
                         '-i', streamUrl,
@@ -3361,6 +3836,10 @@ const server = http.createServer((req, res) => {
             const isolateJob = isolatedTabs.has(tabId) || (!tabId && !String(command).includes('robocopy') && !String(command).includes('/shorts'));
             const jobId = isolateJob ? `${Date.now()}_${crypto.randomBytes(4).toString('hex')}` : null;
             const jobDir = isolateJob ? path.join(DOWNLOADS_DIR, `.job_${jobId}`) : null;
+
+            if (/youtu\.?be/i.test(String(command || ''))) {
+                await awaitWarpReady(5000);
+            }
 
             let parsedPlan;
             try {
