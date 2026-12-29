@@ -330,10 +330,11 @@ function getCookiesFlag(url = '') {
 }
 
 const YTDLP_JS_RUNTIME = fs.existsSync('/usr/local/bin/deno') ? 'deno' : 'node';
+const YT_IOS_PRODUCER_UA = 'com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
 
 function getYtdlpExtractorClients(hasCookies = false) {
-    // android/ios do not support cookies in yt-dlp; put mweb before tv/web_safari and avoid web EJS/SABR stalls
-    return hasCookies ? 'mweb,tv,web_safari' : 'android,ios,web_creator,tv';
+    // Match yt-dlp 2026.12+: tv_downgraded,web with cookies; ios_producer,tv_samsung,visionos,web_embedded without cookies
+    return hasCookies ? 'tv_downgraded,web,mweb' : 'ios_producer,tv_samsung,visionos,web_embedded';
 }
 
 function getBaseYtdlpArgs(url = '', { includeCookies = true } = {}) {
@@ -1299,7 +1300,7 @@ async function resolveFastPreviewStreamUrl(rawUrl) {
         }
     }
 
-    // 3. YouTube (reuse ytStreamCache if present)
+    // 3. YouTube (reuse ytStreamCache or fast cookieless InnerTube IOS_PRODUCER first)
     if (urlHostMatches(cleanUrl, ['youtube.com', 'youtu.be'])) {
         const ytId = extractYouTubeVideoId(cleanUrl);
         if (ytId) {
@@ -1307,13 +1308,25 @@ async function resolveFastPreviewStreamUrl(rawUrl) {
             if (cachedYt && cachedYt.expires > Date.now() && cachedYt.url) {
                 return cachedYt.url;
             }
+            const directYt = await fetchYouTubeDirectStreamViaInnerTube(ytId, { maxHeight: 720, needAudio: false });
+            if (directYt && directYt.url && isSafePublicHttpUrl(directYt.url)) {
+                setBoundedCache(ytStreamCache, ytId, {
+                    url: directYt.url,
+                    userAgent: directYt.userAgent,
+                    height: directYt.height,
+                    sourceTag: 'innertube-direct',
+                    expires: Date.now() + 5 * 60 * 1000
+                }, 40);
+                setBoundedCache(emoteStreamCache, cleanUrl, { streamUrl: directYt.url, expires: Date.now() + 5 * 60 * 1000 }, 30);
+                return directYt.url;
+            }
         }
     }
 
-    // 4. Generic / Twitch VOD / YouTube fallback via yt-dlp -g (720p fast stream)
+    // 4. Generic / Twitch VOD / YouTube fallback via yt-dlp -g (720p fast video stream — no audio needed for frame sampling)
     const ytdlpBin = fs.existsSync('/usr/local/bin/yt-dlp') ? '/usr/local/bin/yt-dlp' : 'yt-dlp';
     const isYT = urlHostMatches(cleanUrl, ['youtube.com', 'youtu.be']);
-    const fmtSelector = isYT ? '22/best[height<=720][acodec!=none]/18/best' : 'best[height<=720]/best';
+    const fmtSelector = isYT ? 'bestvideo[ext=mp4][vcodec^=avc][height<=720]/best[height<=720]/18/best' : 'best[height<=720]/best';
     const args = [
         ...getBaseYtdlpArgs(cleanUrl),
         '-g', '-f', fmtSelector, '--no-playlist', '--no-warnings', '--', cleanUrl
@@ -2217,6 +2230,112 @@ function setBoundedStoryboardCache(videoId, sbInfo) {
     setBoundedCache(ytStoryboardCache, videoId, { info: sbInfo, expires: Date.now() + 30 * 60 * 1000 }, 30);
 }
 
+function parseStoryboardSpecString(rawSpec) {
+    if (!rawSpec || typeof rawSpec !== 'string') return null;
+    const parts = rawSpec.split('|');
+    const baseUrl = parts[0];
+    if (!baseUrl || !baseUrl.startsWith('http')) return null;
+
+    let bestLevel = null;
+    let bestWidth = 0;
+
+    for (let i = 1; i < parts.length; i++) {
+        const segs = parts[i].split('#');
+        if (segs.length < 8) continue;
+        const width = parseInt(segs[0], 10);
+        const height = parseInt(segs[1], 10);
+        const count = parseInt(segs[2], 10);
+        const cols = parseInt(segs[3], 10);
+        const rows = parseInt(segs[4], 10);
+        const interval = parseInt(segs[5], 10);
+        const template = segs[6];
+        const sigh = segs[7];
+
+        if (width > bestWidth) {
+            bestWidth = width;
+            bestLevel = { width, height, count, cols, rows, interval, template, sigh, levelIndex: i - 1, baseUrl };
+        }
+    }
+
+    return bestLevel ? { type: 'spec', ...bestLevel } : null;
+}
+
+// Fast cookieless YouTube InnerTube IOS_PRODUCER direct MP4 resolver (~150ms, no JS player or PO token)
+async function fetchYouTubeDirectStreamViaInnerTube(videoId, { maxHeight = 1080, needAudio = false } = {}) {
+    if (!videoId || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null;
+    try {
+        const payload = {
+            videoId,
+            context: {
+                client: {
+                    clientName: 'IOS_PRODUCER',
+                    clientVersion: '0.147.945',
+                    deviceMake: 'Apple',
+                    deviceModel: 'iPhone16,2',
+                    osName: 'iPhone',
+                    osVersion: '18.3.2.22D82',
+                    hl: 'en',
+                    gl: 'US'
+                }
+            }
+        };
+        const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'User-Agent': YT_IOS_PRODUCER_UA,
+                'X-YouTube-Client-Name': '92',
+                'X-YouTube-Client-Version': '0.147.945',
+                'Accept-Language': 'en-US,en;q=0.9'
+            },
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(7000)
+        });
+        if (!resp.ok) return null;
+        const data = await resp.json();
+
+        // Opportunistically cache storyboard spec if present
+        const sbSpec = data?.storyboards?.playerStoryboardSpecRenderer?.spec;
+        if (sbSpec) {
+            const parsedSb = parseStoryboardSpecString(sbSpec);
+            if (parsedSb) setBoundedStoryboardCache(videoId, parsedSb);
+        }
+
+        if (data?.playabilityStatus?.status !== 'OK') return null;
+
+        const prog = Array.isArray(data?.streamingData?.formats) ? data.streamingData.formats : [];
+        const adaptive = Array.isArray(data?.streamingData?.adaptiveFormats) ? data.streamingData.adaptiveFormats : [];
+        const pool = needAudio ? prog : [...adaptive, ...prog];
+
+        const directVideo = pool.filter(f =>
+            f &&
+            typeof f.url === 'string' &&
+            isSafePublicHttpUrl(f.url) &&
+            typeof f.mimeType === 'string' &&
+            f.mimeType.startsWith('video/')
+        );
+        if (directVideo.length === 0) return null;
+
+        const mp4Avc = directVideo.filter(f => /video\/mp4/i.test(f.mimeType) && /avc1/i.test(f.mimeType));
+        const preferred = mp4Avc.length > 0 ? mp4Avc : directVideo;
+        const withinCap = preferred.filter(f => (f.height || 0) > 0 && (f.height || 0) <= maxHeight);
+        const sorted = (withinCap.length > 0 ? withinCap : preferred).sort((a, b) => (b.height || 0) - (a.height || 0));
+        const chosen = sorted[0];
+        if (!chosen || !chosen.url) return null;
+
+        return {
+            url: chosen.url,
+            userAgent: YT_IOS_PRODUCER_UA,
+            width: chosen.width || 0,
+            height: chosen.height || 0,
+            itag: chosen.itag || 0,
+            client: 'IOS_PRODUCER'
+        };
+    } catch (e) {
+        return null;
+    }
+}
+
 async function getYouTubeStoryboard(videoId, { skipYtdlp = false } = {}) {
     const cachedSb = ytStoryboardCache.get(videoId);
     if (cachedSb && cachedSb.expires > Date.now()) {
@@ -2231,7 +2350,7 @@ async function getYouTubeStoryboard(videoId, { skipYtdlp = false } = {}) {
 
     if (!skipYtdlp) {
         try {
-            const clients = hasCookies ? 'mweb,tv,web_safari' : 'android,ios,web_creator,tv';
+            const clients = getYtdlpExtractorClients(hasCookies);
             const args = [
                 ...(hasCookies ? ['--cookies', cookiesPath] : []),
                 '--dump-json', '--skip-download', '--force-ipv4', '--no-warnings',
@@ -2260,64 +2379,75 @@ async function getYouTubeStoryboard(videoId, { skipYtdlp = false } = {}) {
             }
         } catch (e) {
             ytdlpErr = (e.stderr ? e.stderr.toString() : e.message).slice(0, 300);
-            console.warn(`[yt-dlp Storyboard Warning]: ${ytdlpErr}. Trying native https fallback...`);
+            console.warn(`[yt-dlp Storyboard Warning]: ${ytdlpErr}. Trying native InnerTube/https fallback...`);
         }
     } else {
         ytdlpErr = 'Skipped duplicate yt-dlp check after cloud bot gate';
     }
 
-    let html = '';
+    // Native fallback 1: Lightweight InnerTube JSON (WEB_EMBEDDED_PLAYER + WEB) for playerStoryboardSpecRenderer
+    const sbInnerTubePayloads = [
+        {
+            videoId,
+            context: {
+                client: { clientName: 'WEB_EMBEDDED_PLAYER', clientVersion: '2.20260708.00.00', hl: 'en', gl: 'US' },
+                thirdParty: { embedUrl: 'https://www.reddit.com/' }
+            }
+        },
+        {
+            videoId,
+            context: {
+                client: { clientName: 'WEB', clientVersion: '2.20260708.00.00', hl: 'en', gl: 'US' }
+            }
+        }
+    ];
+    for (const bodyObj of sbInnerTubePayloads) {
+        try {
+            const ir = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'User-Agent': CHROME_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+                body: JSON.stringify(bodyObj),
+                signal: AbortSignal.timeout(5500)
+            });
+            if (ir.ok) {
+                const j = await ir.json();
+                const parsedSb = parseStoryboardSpecString(j?.storyboards?.playerStoryboardSpecRenderer?.spec);
+                if (parsedSb) {
+                    setBoundedStoryboardCache(videoId, parsedSb);
+                    return parsedSb;
+                }
+            }
+        } catch (e) {}
+    }
+
+    // Native fallback 2: Watch page & embed page HTML
     let fetchErr = '';
     const ytCookieHdr = getYouTubeCookieHeader();
     const consentCookie = 'CONSENT=PENDING+999; SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg; PREF=hl=en';
     const combinedCookie = ytCookieHdr ? `${consentCookie}; ${ytCookieHdr}` : consentCookie;
 
-    try {
-        const resp = await fetchWithRedirects(`https://www.youtube.com/watch?v=${videoId}`, { 'Cookie': combinedCookie });
-        if (resp && resp.body) html = resp.body;
-    } catch (e) {
-        fetchErr = e.message;
-    }
-
-    let specMatch = html.match(/"spec":\s*"([^"]+)"/);
-    if (!specMatch) {
-        const unescaped = html.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-        specMatch = unescaped.match(/"spec":\s*"([^"]+)"/);
-    }
-
-    if (!specMatch || !specMatch[1]) {
-        throw new Error(`Storyboard unavailable (ytdlp: ${ytdlpErr || 'none'}, fetch: ${fetchErr || 'no spec match'})`);
-    }
-
-    const rawSpec = specMatch[1];
-    const parts = rawSpec.split('|');
-    const baseUrl = parts[0];
-
-    let bestLevel = null;
-    let bestWidth = 0;
-
-    for (let i = 1; i < parts.length; i++) {
-        const segs = parts[i].split('#');
-        if (segs.length < 8) continue;
-        const width = parseInt(segs[0], 10);
-        const height = parseInt(segs[1], 10);
-        const count = parseInt(segs[2], 10);
-        const cols = parseInt(segs[3], 10);
-        const rows = parseInt(segs[4], 10);
-        const interval = parseInt(segs[5], 10);
-        const template = segs[6];
-        const sigh = segs[7];
-
-        if (width > bestWidth) {
-            bestWidth = width;
-            bestLevel = { width, height, count, cols, rows, interval, template, sigh, levelIndex: i - 1, baseUrl };
+    for (const pageUrl of [`https://www.youtube.com/watch?v=${videoId}`, `https://www.youtube.com/embed/${videoId}`]) {
+        try {
+            const resp = await fetchWithRedirects(pageUrl, { 'Cookie': combinedCookie });
+            const html = resp?.body || '';
+            let specMatch = html.match(/"spec":\s*"([^"]+)"/);
+            if (!specMatch) {
+                const unescaped = html.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+                specMatch = unescaped.match(/"spec":\s*"([^"]+)"/);
+            }
+            if (specMatch && specMatch[1]) {
+                const parsedSb = parseStoryboardSpecString(specMatch[1]);
+                if (parsedSb) {
+                    setBoundedStoryboardCache(videoId, parsedSb);
+                    return parsedSb;
+                }
+            }
+        } catch (e) {
+            fetchErr = e.message;
         }
     }
 
-    if (!bestLevel) throw new Error('Could not parse storyboard spec levels');
-    const sbInfo = { type: 'spec', ...bestLevel };
-    setBoundedStoryboardCache(videoId, sbInfo);
-    return sbInfo;
+    throw new Error(`Storyboard unavailable (ytdlp: ${ytdlpErr || 'none'}, fetch: ${fetchErr || 'no spec match'})`);
 }
 
 async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jpg') {
@@ -2357,77 +2487,124 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
         };
         const tsFormatted = formatSeconds(targetSeconds);
 
+        const runFfmpegExtractFromStream = async (streamUrl, streamUa, sourceTag, qualityLabel) => {
+            const ffArgs = [
+                '-y', '-user_agent', streamUa || CHROME_UA,
+                '-ss', tsFormatted, '-i', streamUrl,
+                '-vf', `${aspectSafeScale},unsharp=5:5:0.8:5:5:0.0`,
+                ...ffmpegOutArgs
+            ];
+            const { stdout: frameBuf } = await execFileAsync('ffmpeg', ffArgs, { encoding: 'buffer', maxBuffer: 25 * 1024 * 1024, timeout: 25000, windowsHide: true });
+            if (frameBuf && frameBuf.length > 1000) {
+                console.log(`[Frame Extract Success] ${sourceTag} frame generated (${outExt.toUpperCase()}): ${frameBuf.length} bytes`);
+                return {
+                    filename: outFilename,
+                    base64Url: `data:${outMime};base64,${frameBuf.toString('base64')}`,
+                    source: sourceTag,
+                    qualityLabel,
+                    ext: outExt
+                };
+            }
+            throw new Error('FFmpeg returned empty frame buffer');
+        };
+
         let hitBotWall = false;
         let timedOutWithCookies = false;
         const cookiesPath = path.join(__dirname, 'cookies.txt');
         const cookiesFlag = getCookiesFlag('https://www.youtube.com');
         const hasCookies = Boolean(cookiesFlag && fs.existsSync(cookiesPath));
 
+        // Stage 0: Cached stream URL (from previous InnerTube or yt-dlp lookup)
+        const cachedStream = ytStreamCache.get(videoId);
+        if (cachedStream && cachedStream.expires > Date.now() && cachedStream.url) {
+            try {
+                console.log(`[Frame Extract] Using cached stream URL for ${videoId} at ${tsFormatted}...`);
+                const label = cachedStream.sourceTag === 'innertube-direct'
+                    ? `Direct HD Stream (No Cookies · ${cachedStream.height ? `${cachedStream.height}p ` : ''}${outExt.toUpperCase()})`
+                    : `Direct Video Stream (${outExt.toUpperCase()})`;
+                return await runFfmpegExtractFromStream(cachedStream.url, cachedStream.userAgent, cachedStream.sourceTag || 'direct-stream', label);
+            } catch (cacheErr) {
+                ytStreamCache.delete(videoId);
+                console.warn(`[Frame Extract Notice]: Cached stream URL failed (${cacheErr.message}). Re-resolving...`);
+            }
+        }
+
+        // Stage 1: Fast cookieless InnerTube IOS_PRODUCER (~150ms, direct 1080p/720p H.264 MP4, zero cookies / zero yt-dlp)
+        try {
+            const directYt = await fetchYouTubeDirectStreamViaInnerTube(videoId, { maxHeight: 1080, needAudio: false });
+            if (directYt && directYt.url) {
+                console.log(`[Frame Extract] InnerTube IOS_PRODUCER resolved ${directYt.width}x${directYt.height} MP4 (itag ${directYt.itag}) for ${videoId} at ${tsFormatted}...`);
+                setBoundedCache(ytStreamCache, videoId, {
+                    url: directYt.url,
+                    userAgent: directYt.userAgent,
+                    height: directYt.height,
+                    sourceTag: 'innertube-direct',
+                    expires: Date.now() + 5 * 60 * 1000
+                }, 40);
+                return await runFfmpegExtractFromStream(
+                    directYt.url,
+                    directYt.userAgent,
+                    'innertube-direct',
+                    `Direct HD Stream (No Cookies · ${directYt.height || 1080}p ${outExt.toUpperCase()})`
+                );
+            }
+        } catch (itErr) {
+            ytStreamCache.delete(videoId);
+            console.warn(`[Frame Extract Notice]: InnerTube IOS_PRODUCER failed (${itErr.message}). Falling back to yt-dlp...`);
+        }
+
+        // Stage 2: yt-dlp -g with 2026.12 modern clients & video-only-friendly MP4 format selector
         try {
             let streamUrl = '';
-            const cachedStream = ytStreamCache.get(videoId);
-            if (cachedStream && cachedStream.expires > Date.now()) {
-                streamUrl = cachedStream.url;
-                console.log(`[Frame Extract] Using cached stream URL for ${videoId} at ${tsFormatted}...`);
-            } else {
-                console.log(`[Frame Extract] Attempting async direct stream extraction for ${videoId} at ${tsFormatted}...`);
-                const ytdlpBin = fs.existsSync('/usr/local/bin/yt-dlp') ? '/usr/local/bin/yt-dlp' : 'yt-dlp';
-                const attempts = hasCookies
-                    ? [{ useCookies: true, clients: 'mweb,tv,web_safari' }, { useCookies: false, clients: 'android' }]
-                    : [{ useCookies: false, clients: 'android' }];
+            console.log(`[Frame Extract] Attempting async yt-dlp stream extraction for ${videoId} at ${tsFormatted}...`);
+            const ytdlpBin = fs.existsSync('/usr/local/bin/yt-dlp') ? '/usr/local/bin/yt-dlp' : 'yt-dlp';
+            // Try cookieless modern clients first so user cookies aren't needlessly exposed; fall back to cookies if available
+            const attempts = hasCookies
+                ? [
+                    { useCookies: false, clients: 'ios_producer,tv_samsung,visionos,web_embedded' },
+                    { useCookies: true, clients: 'tv_downgraded,web,mweb' }
+                ]
+                : [{ useCookies: false, clients: 'ios_producer,tv_samsung,visionos,web_embedded' }];
 
-                for (const att of attempts) {
-                    try {
-                        const args = [
-                            ...(att.useCookies ? ['--cookies', cookiesPath] : []),
-                            '-g', '-f', '22/best[height<=720][acodec!=none]/18/best',
-                            '--force-ipv4', '--no-warnings', '--js-runtimes', YTDLP_JS_RUNTIME,
-                            '--extractor-args', `youtube:player_client=${att.clients}`,
-                            `https://www.youtube.com/watch?v=${videoId}`
-                        ];
-                        const { stdout } = await execFileAsync(ytdlpBin, args, { timeout: att.useCookies ? 45000 : 12000, windowsHide: true });
-                        const matched = (stdout || '').trim().match(/https?:\/\/[^\r\n]+/);
-                        if (matched && matched[0]) {
-                            streamUrl = matched[0];
-                            if (att.useCookies) cookiesRejectedByYouTube = false;
-                            setBoundedCache(ytStreamCache, videoId, { url: streamUrl, expires: Date.now() + 5 * 60 * 1000 }, 40);
-                            break;
-                        }
-                    } catch (attErr) {
-                        const msg = (attErr.stderr ? attErr.stderr.toString() : attErr.message) || '';
-                        const firstErrLine = msg.split(/[\r\n]+/).filter(Boolean).slice(-1)[0] || msg.slice(0, 220);
-                        console.warn(`[Frame Extract Attempt Failed] (${att.useCookies ? 'with-cookies' : 'cookieless'}: ${att.clients}): ${firstErrLine}`);
-                        if (/not a bot|Sign in to confirm|cookies are no longer valid/i.test(msg)) {
-                            hitBotWall = true;
-                            if (att.useCookies) cookiesRejectedByYouTube = true;
-                        } else if (att.useCookies && (attErr.killed || attErr.signal === 'SIGTERM')) {
-                            timedOutWithCookies = true;
-                            break;
-                        }
+            for (const att of attempts) {
+                try {
+                    const args = [
+                        ...(att.useCookies ? ['--cookies', cookiesPath] : []),
+                        '-g', '-f', 'bestvideo[ext=mp4][vcodec^=avc][height<=1080]/bestvideo[height<=1080]/best[height<=1080]/18/best',
+                        '--force-ipv4', '--no-warnings', '--js-runtimes', YTDLP_JS_RUNTIME,
+                        '--extractor-args', `youtube:player_client=${att.clients}`,
+                        `https://www.youtube.com/watch?v=${videoId}`
+                    ];
+                    const { stdout } = await execFileAsync(ytdlpBin, args, { timeout: att.useCookies ? 45000 : 18000, windowsHide: true });
+                    const matched = (stdout || '').trim().match(/https?:\/\/[^\r\n]+/);
+                    if (matched && matched[0]) {
+                        streamUrl = matched[0];
+                        if (att.useCookies) cookiesRejectedByYouTube = false;
+                        setBoundedCache(ytStreamCache, videoId, {
+                            url: streamUrl,
+                            userAgent: CHROME_UA,
+                            sourceTag: 'direct-stream',
+                            expires: Date.now() + 5 * 60 * 1000
+                        }, 40);
+                        break;
+                    }
+                } catch (attErr) {
+                    const msg = (attErr.stderr ? attErr.stderr.toString() : attErr.message) || '';
+                    const firstErrLine = msg.split(/[\r\n]+/).filter(Boolean).slice(-1)[0] || msg.slice(0, 220);
+                    console.warn(`[Frame Extract Attempt Failed] (${att.useCookies ? 'with-cookies' : 'cookieless'}: ${att.clients}): ${firstErrLine}`);
+                    if (/not a bot|Sign in to confirm|cookies are no longer valid/i.test(msg)) {
+                        hitBotWall = true;
+                        if (att.useCookies) cookiesRejectedByYouTube = true;
+                    } else if (att.useCookies && (attErr.killed || attErr.signal === 'SIGTERM')) {
+                        timedOutWithCookies = true;
+                        break;
                     }
                 }
             }
 
             if (streamUrl && streamUrl.startsWith('http')) {
                 console.log(`[Frame Extract] Extracting ${outExt.toUpperCase()} frame at ${tsFormatted}...`);
-                const ffArgs = [
-                    '-y', '-user_agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-                    '-ss', tsFormatted, '-i', streamUrl,
-                    '-vf', `${aspectSafeScale},unsharp=5:5:0.8:5:5:0.0`,
-                    ...ffmpegOutArgs
-                ];
-                const { stdout: frameBuf } = await execFileAsync('ffmpeg', ffArgs, { encoding: 'buffer', maxBuffer: 25 * 1024 * 1024, timeout: 25000, windowsHide: true });
-
-                if (frameBuf && frameBuf.length > 1000) {
-                    console.log(`[Frame Extract Success] Direct frame generated (${outExt.toUpperCase()}): ${frameBuf.length} bytes`);
-                    return {
-                        filename: outFilename,
-                        base64Url: `data:${outMime};base64,${frameBuf.toString('base64')}`,
-                        source: 'direct-stream',
-                        qualityLabel: `Direct Video Stream (${outExt.toUpperCase()})`,
-                        ext: outExt
-                    };
-                }
+                return await runFfmpegExtractFromStream(streamUrl, CHROME_UA, 'direct-stream', `Direct Video Stream (${outExt.toUpperCase()})`);
             }
         } catch (streamErr) {
             ytStreamCache.delete(videoId);

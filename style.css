@@ -1501,6 +1501,30 @@ input[type="number"] {
     border-color: #c084fc !important;
 }
 
+.btn-region-snap {
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.22) 0%, rgba(6, 182, 212, 0.22) 100%) !important;
+    color: #a7f3d0 !important;
+    font-weight: 600 !important;
+    border: 1px solid rgba(52, 211, 153, 0.5) !important;
+    transition: all 0.25s ease !important;
+}
+
+.btn-region-snap:hover {
+    transform: translateY(-1px);
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.36) 0%, rgba(6, 182, 212, 0.36) 100%) !important;
+    color: #ffffff !important;
+    box-shadow: 0 0 16px rgba(16, 185, 129, 0.45) !important;
+    border-color: #34d399 !important;
+}
+
+.bot-fallback-snap-row {
+    margin-top: 8px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
 /* Captured Thumbnail Frame Preview Card */
 .captured-thumbnail-card {
     margin-top: 12px;

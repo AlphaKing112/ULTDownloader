@@ -4673,6 +4673,292 @@ document.addEventListener('DOMContentLoaded', () => {
     let lastCapturedThumbData = null;
     let inFlightThumbCapture = null; // { key, promise } to prevent duplicate parallel frame requests
 
+    function renderCapturedThumbPreview(thumbUrl, filename, capturedTime, isFrame = true, meta = {}, activeUrl = '') {
+        const displayTime = capturedTime || '00:00:00';
+        const isCover = !isFrame || displayTime === '00:00:00';
+        const outFormat = meta.ext || (document.getElementById('thumb-format')?.value === 'png' ? 'png' : 'jpg');
+        const resolvedUrl = activeUrl || getPreferredActiveUrl() || '';
+        lastCapturedThumbData = {
+            success: true,
+            thumbnailUrl: thumbUrl,
+            downloadUrl: thumbUrl,
+            isFrame: !isCover,
+            source: meta.source || (isCover ? 'cover' : 'direct-stream'),
+            qualityLabel: meta.qualityLabel || '',
+            ext: outFormat,
+            timestamp: displayTime,
+            requestedTimestamp: meta.requestedTimestamp || (isCover ? '' : displayTime),
+            filename: filename || (isCover ? 'default_cover_1080p.jpg' : `thumbnail_${displayTime.replace(/:/g, '-')}.${outFormat}`)
+        };
+
+        const card = document.getElementById('captured-thumbnail-card');
+        const img = document.getElementById('captured-thumb-img');
+        const label = document.getElementById('captured-thumb-time-label');
+        const overlay = document.getElementById('captured-thumb-timestamp-overlay');
+        const bannerText = document.getElementById('captured-thumb-banner-text');
+
+        const applyYtImgFallback = (imgEl) => {
+            applyYouTubeCoverFallback(imgEl, extractYtId(resolvedUrl), (nextSrc) => {
+                if (lastCapturedThumbData && isCover) {
+                    lastCapturedThumbData.thumbnailUrl = nextSrc;
+                    lastCapturedThumbData.downloadUrl = nextSrc;
+                }
+            });
+        };
+
+        if (img) {
+            applyYtImgFallback(img);
+            img.src = thumbUrl;
+        }
+        if (label) label.textContent = isCover ? `Default Cover (${meta.qualityLabel || 'HD'})` : `Frame at ${displayTime}`;
+        if (overlay) overlay.textContent = isCover ? (meta.qualityLabel || 'HD Cover') : displayTime;
+        if (bannerText) {
+            if (isCover) {
+                const snapBtnHtml = meta.botBlocked
+                    ? `<div class="bot-fallback-snap-row"><button type="button" class="btn btn-sm btn-region-snap" onclick="captureFrameViaBrowserRegion(lastCapturedThumbData?.requestedTimestamp || null)"><i class="fa-solid fa-crosshairs"></i> Capture Direct from Player (No Cookies)</button></div>`
+                    : '';
+                bannerText.innerHTML = meta.errorNotice
+                    ? `⚠️ ${escapeHtml(meta.errorNotice)}${snapBtnHtml}`
+                    : `✨ <strong>Official Cover (${escapeHtml(meta.qualityLabel || '1080p Full HD')})</strong> loaded directly from video CDN in maximum quality.`;
+            } else if (meta.source === 'browser-region' || meta.source === 'browser-canvas') {
+                bannerText.innerHTML = `🎯 <strong>${escapeHtml(meta.qualityLabel || 'Browser Live Snap (No Cookies)')}</strong> captured directly from your player at <strong>${escapeHtml(displayTime)}</strong>.`;
+            } else if (meta.source === 'direct-stream' || meta.source === 'innertube-direct') {
+                bannerText.innerHTML = `✨ <strong>Direct Video Stream Frame (${escapeHtml(meta.qualityLabel || outFormat.toUpperCase())})</strong> extracted at <strong>${escapeHtml(displayTime)}</strong>.`;
+            } else {
+                bannerText.innerHTML = `⚡ <strong>${escapeHtml(meta.qualityLabel || 'Timeline Storyboard Upscaled to 1080p')}</strong> extracted at <strong>${escapeHtml(displayTime)}</strong>.`;
+            }
+        }
+        if (card) {
+            card.classList.remove('hidden');
+            card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+
+        // Also populate the Thumbnail Grabber tab view
+        const thumbInput = document.getElementById('thumb-url');
+        const thumbTimeInput = document.getElementById('thumb-timestamp');
+        if (thumbInput && !thumbInput.value.trim() && resolvedUrl) thumbInput.value = resolvedUrl;
+        if (thumbTimeInput) {
+            if (isCover) thumbTimeInput.value = '';
+            else if (/^\d/.test(displayTime)) thumbTimeInput.value = displayTime;
+        }
+        updateActionBtnForTab();
+        const thumbImg = document.getElementById('thumb-preview-img');
+        if (thumbImg) {
+            applyYtImgFallback(thumbImg);
+            thumbImg.src = thumbUrl;
+        }
+        const thumbCap = document.getElementById('thumb-preview-caption');
+        if (thumbCap) {
+            thumbCap.textContent = isCover ? `Official Cover (${meta.qualityLabel || '1080p HD'})` : `Frame at ${displayTime} — ready to download`;
+        }
+        const thumbCard = document.getElementById('thumbnail-preview-card');
+        if (thumbCard) thumbCard.classList.remove('hidden');
+    }
+
+    function parseSimpleTimestampToSec(raw) {
+        if (typeof raw === 'number' && Number.isFinite(raw)) return Math.max(0, raw);
+        const s = String(raw || '').trim();
+        if (!s) return 0;
+        if (/^\d+(\.\d+)?$/.test(s)) return Math.max(0, parseFloat(s));
+        const parts = s.split(':').map(Number);
+        if (parts.some(n => !Number.isFinite(n))) return 0;
+        if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+        if (parts.length === 2) return parts[0] * 60 + parts[1];
+        return 0;
+    }
+
+    window.captureFrameViaBrowserRegion = async function(requestedTime = null) {
+        const activeUrl = getPreferredActiveUrl();
+        const chosenFormat = document.getElementById('thumb-format')?.value === 'png' ? 'png' : 'jpg';
+        const outMime = chosenFormat === 'png' ? 'image/png' : 'image/jpeg';
+        const titleVal = document.getElementById('thumb-title')?.value.trim() || document.getElementById('section-title')?.value.trim() || '';
+        const ytId = extractYtId(activeUrl);
+        const cleanTitle = sanitizeFilename(titleVal) || ytId || 'player';
+
+        const playerCard = document.getElementById('media-player-card');
+        const container = document.getElementById('player-iframe-container');
+        if (!container || !playerCard || playerCard.classList.contains('hidden')) {
+            if (activeUrl && typeof updateMediaPlayer === 'function') {
+                await updateMediaPlayer(activeUrl);
+                await new Promise(r => setTimeout(r, 700));
+            }
+        }
+        if (!container || container.getBoundingClientRect().width < 40 || container.getBoundingClientRect().height < 40) {
+            logToConsole('[Live Snap] Open a video in the embedded player first, pause at your target frame, then click Live Snap.', 'warning');
+            return null;
+        }
+
+        // Optional seek if a specific timestamp was requested (e.g. from bot-blocked banner)
+        const targetSec = requestedTime ? parseSimpleTimestampToSec(requestedTime) : 0;
+        const curSecBefore = getPlayerCurrentTime();
+        if (targetSec > 0 && Math.abs(targetSec - curSecBefore) > 1.5) {
+            try {
+                if (activePlayerType === 'youtube' && ytPlayerInstance && typeof ytPlayerInstance.seekTo === 'function') {
+                    ytPlayerInstance.seekTo(targetSec, true);
+                    await new Promise(r => setTimeout(r, 750));
+                } else {
+                    const directVid = container.querySelector('video');
+                    if (directVid) {
+                        directVid.currentTime = targetSec;
+                        await new Promise(r => setTimeout(r, 450));
+                    }
+                }
+            } catch (e) {}
+        }
+
+        const liveSec = getPlayerCurrentTime();
+        const effectiveSec = liveSec > 0 ? liveSec : targetSec;
+        const timeStr = effectiveSec > 0 ? formatSecondsToHHMMSS(effectiveSec) : (requestedTime || '00:00:00');
+        const safeTs = timeStr.replace(/:/g, '-');
+        const filename = `${cleanTitle}_snap_${safeTs}.${chosenFormat}`;
+
+        const btn = document.getElementById('btn-player-region-capture');
+        const origHtml = btn ? btn.innerHTML : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>Capturing...</span>`;
+        }
+
+        try {
+            // Fast path A: Direct HTML5 <video> element (zero browser prompt when CORS permits)
+            const directVideo = container.querySelector('video');
+            if (directVideo && directVideo.videoWidth > 0 && directVideo.videoHeight > 0 && directVideo.readyState >= 2) {
+                try {
+                    const c = document.createElement('canvas');
+                    c.width = directVideo.videoWidth;
+                    c.height = directVideo.videoHeight;
+                    const ctx = c.getContext('2d');
+                    ctx.drawImage(directVideo, 0, 0, c.width, c.height);
+                    const dataUrl = c.toDataURL(outMime, 0.95);
+                    if (dataUrl && dataUrl.length > 2000) {
+                        renderCapturedThumbPreview(dataUrl, filename, timeStr, true, {
+                            source: 'browser-canvas',
+                            qualityLabel: `Direct Player Canvas (${c.width}x${c.height} · No Cookies)`,
+                            ext: chosenFormat
+                        }, activeUrl);
+                        logToConsole(`[Live Snap] Captured native ${c.width}x${c.height} frame directly from HTML5 player at ${timeStr}!`, 'success');
+                        return lastCapturedThumbData;
+                    }
+                } catch (corsErr) {
+                    // Cross-origin video tainted canvas — fall through to Region Capture
+                }
+            }
+
+            // Fast path B: Browser Region Capture API (CropTarget.fromElement + getDisplayMedia preferCurrentTab)
+            if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+                logToConsole('[Live Snap] Browser tab capture is not supported on this device/browser (use desktop Chrome, Edge, or Brave).', 'warning');
+                return null;
+            }
+
+            // Ensure player is cleanly visible in viewport before cropping
+            container.scrollIntoView({ behavior: 'instant', block: 'center' });
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+            logToConsole('[Live Snap] Select "This Tab" and click Share to grab an instant cookie-free HD frame from the player...', 'info');
+            const stream = await navigator.mediaDevices.getDisplayMedia({
+                video: { displaySurface: 'browser', frameRate: { ideal: 30, max: 30 } },
+                audio: false,
+                preferCurrentTab: true,
+                selfBrowserSurface: 'include',
+                surfaceSwitching: 'exclude'
+            });
+
+            const [track] = stream.getVideoTracks();
+            let usedRegionCrop = false;
+            try {
+                if (track && typeof window.CropTarget !== 'undefined' && typeof window.CropTarget.fromElement === 'function' && typeof track.cropTo === 'function') {
+                    try {
+                        const cropTarget = await window.CropTarget.fromElement(container);
+                        await track.cropTo(cropTarget);
+                        usedRegionCrop = true;
+                    } catch (cropErr) {
+                        console.warn('[Live Snap] CropTarget unavailable for chosen surface, using viewport bounds crop:', cropErr.message);
+                    }
+                }
+
+                const capVideo = document.createElement('video');
+                capVideo.muted = true;
+                capVideo.playsInline = true;
+                capVideo.srcObject = stream;
+
+                await new Promise((resolve, reject) => {
+                    const timeoutId = setTimeout(() => reject(new Error('Capture video stream timed out')), 5000);
+                    capVideo.onloadedmetadata = () => {
+                        clearTimeout(timeoutId);
+                        capVideo.play().then(resolve).catch(resolve);
+                    };
+                    capVideo.onerror = () => {
+                        clearTimeout(timeoutId);
+                        reject(new Error('Failed to decode captured frame'));
+                    };
+                });
+
+                // Wait briefly for browser Share dialog fade-out and CropTarget compositor frame
+                await new Promise(r => setTimeout(r, 280));
+                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+                const vw = capVideo.videoWidth;
+                const vh = capVideo.videoHeight;
+                if (!vw || !vh) throw new Error('Captured video dimensions were empty');
+
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d');
+                const settings = track && typeof track.getSettings === 'function' ? track.getSettings() : {};
+
+                if (usedRegionCrop) {
+                    canvas.width = vw;
+                    canvas.height = vh;
+                    ctx.drawImage(capVideo, 0, 0, vw, vh);
+                } else if (settings.displaySurface === 'browser') {
+                    const rect = container.getBoundingClientRect();
+                    const scaleX = vw / Math.max(1, window.innerWidth);
+                    const scaleY = vh / Math.max(1, window.innerHeight);
+                    const sx = Math.max(0, Math.round(rect.left * scaleX));
+                    const sy = Math.max(0, Math.round(rect.top * scaleY));
+                    const sw = Math.min(vw - sx, Math.max(1, Math.round(rect.width * scaleX)));
+                    const sh = Math.min(vh - sy, Math.max(1, Math.round(rect.height * scaleY)));
+                    canvas.width = sw;
+                    canvas.height = sh;
+                    ctx.drawImage(capVideo, sx, sy, sw, sh, 0, 0, sw, sh);
+                } else {
+                    canvas.width = vw;
+                    canvas.height = vh;
+                    ctx.drawImage(capVideo, 0, 0, vw, vh);
+                }
+
+                const dataUrl = canvas.toDataURL(outMime, 0.95);
+                if (!dataUrl || dataUrl.length < 1500) {
+                    throw new Error('Captured canvas image was empty');
+                }
+
+                const capturedTimeLabel = timeStr === '00:00:00' ? 'Live Frame' : timeStr;
+                renderCapturedThumbPreview(dataUrl, filename, capturedTimeLabel, true, {
+                    source: 'browser-region',
+                    qualityLabel: `Browser Live Snap (${canvas.width}x${canvas.height} · No Cookies)`,
+                    ext: chosenFormat
+                }, activeUrl);
+                logToConsole(`[Live Snap] Captured ${canvas.width}x${canvas.height} ${chosenFormat.toUpperCase()} frame directly from browser player (no cookies used)!`, 'success');
+                return lastCapturedThumbData;
+            } finally {
+                try {
+                    stream.getTracks().forEach(t => t.stop());
+                } catch (e) {}
+            }
+        } catch (err) {
+            if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
+                logToConsole('[Live Snap] Capture canceled.', 'info');
+            } else {
+                logToConsole(`[Live Snap Error] ${err?.message || 'Could not capture frame from browser player'}`, 'warning');
+            }
+            return null;
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = origHtml;
+            }
+        }
+    };
+
     window.captureThumbnailFromPlayer = async function(requestedTime = null) {
         let timeStr = requestedTime;
         if (!timeStr) {
@@ -4715,76 +5001,11 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const runCapture = async () => {
-
         const showCapturedPreview = (thumbUrl, filename, capturedTime, isFrame = true, meta = {}) => {
-            const displayTime = capturedTime || timeStr || '00:00:00';
-            const isCover = !isFrame || displayTime === '00:00:00';
-            const outFormat = meta.ext || (document.getElementById('thumb-format')?.value === 'png' ? 'png' : 'jpg');
-            lastCapturedThumbData = {
-                success: true,
-                thumbnailUrl: thumbUrl,
-                downloadUrl: thumbUrl,
-                isFrame: !isCover,
-                source: meta.source || (isCover ? 'cover' : 'direct-stream'),
-                qualityLabel: meta.qualityLabel || '',
-                ext: outFormat,
-                timestamp: displayTime,
-                filename: filename || (isCover ? 'default_cover_1080p.jpg' : `thumbnail_${displayTime.replace(/:/g, '-')}.${outFormat}`)
-            };
-
-            const card = document.getElementById('captured-thumbnail-card');
-            const img = document.getElementById('captured-thumb-img');
-            const label = document.getElementById('captured-thumb-time-label');
-            const overlay = document.getElementById('captured-thumb-timestamp-overlay');
-            const bannerText = document.getElementById('captured-thumb-banner-text');
-
-            const applyYtImgFallback = (imgEl) => {
-                applyYouTubeCoverFallback(imgEl, extractYtId(activeUrl), (nextSrc) => {
-                    if (lastCapturedThumbData && isCover) {
-                        lastCapturedThumbData.thumbnailUrl = nextSrc;
-                        lastCapturedThumbData.downloadUrl = nextSrc;
-                    }
-                });
-            };
-
-            if (img) {
-                applyYtImgFallback(img);
-                img.src = thumbUrl;
-            }
-            if (label) label.textContent = isCover ? `Default Cover (${meta.qualityLabel || 'HD'})` : `Frame at ${displayTime}`;
-            if (overlay) overlay.textContent = isCover ? (meta.qualityLabel || 'HD Cover') : displayTime;
-            if (bannerText) {
-                if (isCover) {
-                    bannerText.innerHTML = meta.errorNotice
-                        ? `⚠️ ${escapeHtml(meta.errorNotice)}`
-                        : `✨ <strong>Official Cover (${escapeHtml(meta.qualityLabel || '1080p Full HD')})</strong> loaded directly from video CDN in maximum quality.`;
-                } else if (meta.source === 'direct-stream') {
-                    bannerText.innerHTML = `✨ <strong>Direct Video Stream Frame (${escapeHtml(meta.qualityLabel || outFormat.toUpperCase())})</strong> extracted at <strong>${displayTime}</strong>.`;
-                } else {
-                    bannerText.innerHTML = `⚡ <strong>${escapeHtml(meta.qualityLabel || 'Timeline Storyboard Upscaled to 1080p')}</strong> extracted at <strong>${displayTime}</strong>.`;
-                }
-            }
-            if (card) {
-                card.classList.remove('hidden');
-                card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-            }
-
-            // Also populate the Thumbnail Grabber tab view
-            const thumbInput = document.getElementById('thumb-url');
-            if (thumbInput && !thumbInput.value.trim()) thumbInput.value = activeUrl;
-            if (thumbTimeInput) thumbTimeInput.value = isCover ? '' : displayTime;
-            updateActionBtnForTab();
-            const thumbImg = document.getElementById('thumb-preview-img');
-            if (thumbImg) {
-                applyYtImgFallback(thumbImg);
-                thumbImg.src = thumbUrl;
-            }
-            const thumbCap = document.getElementById('thumb-preview-caption');
-            if (thumbCap) {
-                thumbCap.textContent = isCover ? `Official Cover (${meta.qualityLabel || '1080p HD'})` : `Frame at ${displayTime} — ready to download`;
-            }
-            const thumbCard = document.getElementById('thumbnail-preview-card');
-            if (thumbCard) thumbCard.classList.remove('hidden');
+            renderCapturedThumbPreview(thumbUrl, filename, capturedTime || timeStr, isFrame, {
+                ...meta,
+                requestedTimestamp: isDefaultZero ? '' : timeStr
+            }, activeUrl);
         };
 
         // If player is at 00:00:00 (default), resolve official high-resolution default cover via backend
@@ -4939,14 +5160,24 @@ document.addEventListener('DOMContentLoaded', () => {
         const thumbUrl = lastCapturedThumbData?.thumbnailUrl || lastCapturedThumbData?.downloadUrl;
         if (!thumbUrl) return;
         try {
-            const res = await fetch(thumbUrl);
-            const blob = await res.blob();
+            const syncBlob = dataUrlToBlob(thumbUrl);
+            let blob = syncBlob || await (await fetch(thumbUrl)).blob();
+            // Browser ClipboardItem requires image/png in Chromium/Safari; convert JPEG/WebP transparently
+            if (blob.type !== 'image/png') {
+                const bitmap = await createImageBitmap(blob);
+                const c = document.createElement('canvas');
+                c.width = bitmap.width;
+                c.height = bitmap.height;
+                c.getContext('2d').drawImage(bitmap, 0, 0);
+                bitmap.close();
+                blob = await new Promise(resolve => c.toBlob(resolve, 'image/png'));
+            }
             await navigator.clipboard.write([
-                new ClipboardItem({ [blob.type]: blob })
+                new ClipboardItem({ 'image/png': blob })
             ]);
             logToConsole('[Clipboard] Thumbnail copied directly to your clipboard!', 'success');
         } catch (e) {
-            logToConsole('[Clipboard] Right-click the image or click Download JPG to save.', 'system');
+            logToConsole('[Clipboard] Right-click the image or click Download Image to save.', 'system');
         }
     };
 
