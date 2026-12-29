@@ -600,6 +600,33 @@ function initWarpProxyOnce() {
                 throw new Error('wgcf did not generate wgcf-profile.conf');
             }
 
+            // Force IPv4-only inside wgcf-profile.conf so wireproxy exits on Cloudflare WARP IPv4 (104.28.x.x)
+            // instead of the heavily bot-flagged WARP IPv6 subnet (2a09:bac5::/32)
+            if (process.env.WARP_ALLOW_IPV6 !== '1') {
+                try {
+                    const rawWg = fs.readFileSync(profilePath, 'utf8');
+                    const ipv4OnlyWg = rawWg.split(/\r?\n/).map(line => {
+                        if (/^\s*Address\s*=/i.test(line)) {
+                            const vals = line.split('=')[1].split(',').map(s => s.trim()).filter(s => s && !s.includes(':'));
+                            return vals.length ? `Address = ${vals.join(', ')}` : line;
+                        }
+                        if (/^\s*DNS\s*=/i.test(line)) {
+                            const vals = line.split('=')[1].split(',').map(s => s.trim()).filter(s => s && !s.includes(':'));
+                            return vals.length ? `DNS = ${vals.join(', ')}` : 'DNS = 1.1.1.1, 1.0.0.1';
+                        }
+                        if (/^\s*AllowedIPs\s*=/i.test(line)) {
+                            const vals = line.split('=')[1].split(',').map(s => s.trim()).filter(s => s && !s.includes(':'));
+                            return vals.length ? `AllowedIPs = ${vals.join(', ')}` : 'AllowedIPs = 0.0.0.0/0';
+                        }
+                        return line;
+                    }).join('\n');
+                    fs.writeFileSync(profilePath, ipv4OnlyWg, { encoding: 'utf8', mode: 0o600 });
+                    console.log('[WARP] Configured IPv4-only WireGuard tunnel (avoiding bot-flagged WARP IPv6 range).');
+                } catch (wgStripErr) {
+                    console.warn(`[WARP] Could not strip IPv6 from wgcf-profile.conf: ${wgStripErr.message}`);
+                }
+            }
+
             const wpConf = [
                 `WGConfig = ${profilePath}`,
                 '',
@@ -2689,26 +2716,14 @@ function parseStoryboardSpecString(rawSpec) {
     return bestLevel ? { type: 'spec', ...bestLevel } : null;
 }
 
-// Fast cookieless YouTube InnerTube IOS_PRODUCER direct MP4 resolver (~150ms, no JS player or PO token)
-async function fetchYouTubeDirectStreamViaInnerTube(videoId, { maxHeight = 1080, needAudio = false } = {}) {
-    if (!videoId || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null;
+let ytVisitorDataCache = { value: '', expires: 0 };
+
+async function getYouTubeVisitorData() {
+    if (ytVisitorDataCache.value && ytVisitorDataCache.expires > Date.now()) {
+        return ytVisitorDataCache.value;
+    }
     try {
-        const payload = {
-            videoId,
-            context: {
-                client: {
-                    clientName: 'IOS_PRODUCER',
-                    clientVersion: '0.147.945',
-                    deviceMake: 'Apple',
-                    deviceModel: 'iPhone16,2',
-                    osName: 'iPhone',
-                    osVersion: '18.3.2.22D82',
-                    hl: 'en',
-                    gl: 'US'
-                }
-            }
-        };
-        const resp = await ytFetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        const resp = await ytFetch('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -2717,53 +2732,150 @@ async function fetchYouTubeDirectStreamViaInnerTube(videoId, { maxHeight = 1080,
                 'X-YouTube-Client-Version': '0.147.945',
                 'Accept-Language': 'en-US,en;q=0.9'
             },
-            body: JSON.stringify(payload),
-            timeoutMs: 8000
+            body: JSON.stringify({
+                context: {
+                    client: {
+                        clientName: 'IOS_PRODUCER',
+                        clientVersion: '0.147.945',
+                        deviceMake: 'Apple',
+                        deviceModel: 'iPhone16,2',
+                        osName: 'iPhone',
+                        osVersion: '18.3.2.22D82',
+                        hl: 'en',
+                        gl: 'US'
+                    }
+                }
+            }),
+            timeoutMs: 5000
         });
-        if (!resp.ok) return null;
-        const data = await resp.json();
-
-        // Opportunistically cache storyboard spec if present
-        const sbSpec = data?.storyboards?.playerStoryboardSpecRenderer?.spec;
-        if (sbSpec) {
-            const parsedSb = parseStoryboardSpecString(sbSpec);
-            if (parsedSb) setBoundedStoryboardCache(videoId, parsedSb);
+        if (resp.ok) {
+            const j = await resp.json();
+            const vd = j?.responseContext?.visitorData || '';
+            if (vd) {
+                ytVisitorDataCache = { value: vd, expires: Date.now() + 20 * 60 * 1000 };
+                return vd;
+            }
         }
+    } catch (e) {}
+    return '';
+}
 
-        if (data?.playabilityStatus?.status !== 'OK') return null;
+// Fast cookieless YouTube InnerTube direct MP4 resolver (IOS_PRODUCER -> VISIONOS, no JS player or PO token)
+async function fetchYouTubeDirectStreamViaInnerTube(videoId, { maxHeight = 1080, needAudio = false, diag = null } = {}) {
+    if (!videoId || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null;
+    const visitorData = await getYouTubeVisitorData();
 
-        const prog = Array.isArray(data?.streamingData?.formats) ? data.streamingData.formats : [];
-        const adaptive = Array.isArray(data?.streamingData?.adaptiveFormats) ? data.streamingData.adaptiveFormats : [];
-        const pool = needAudio ? prog : [...adaptive, ...prog];
+    const candidates = [
+        {
+            label: 'IOS_PRODUCER',
+            clientId: '92',
+            version: '0.147.945',
+            ua: YT_IOS_PRODUCER_UA,
+            client: {
+                clientName: 'IOS_PRODUCER',
+                clientVersion: '0.147.945',
+                deviceMake: 'Apple',
+                deviceModel: 'iPhone16,2',
+                osName: 'iPhone',
+                osVersion: '18.3.2.22D82',
+                hl: 'en',
+                gl: 'US',
+                ...(visitorData ? { visitorData } : {})
+            }
+        },
+        {
+            label: 'VISIONOS',
+            clientId: '101',
+            version: '1.02',
+            ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+            client: {
+                clientName: 'VISIONOS',
+                clientVersion: '1.02',
+                deviceMake: 'Apple',
+                deviceModel: 'RealityDevice17,1',
+                osName: 'visionOS',
+                osVersion: '26.5.23O471',
+                hl: 'en',
+                gl: 'US',
+                ...(visitorData ? { visitorData } : {})
+            }
+        }
+    ];
 
-        const directVideo = pool.filter(f =>
-            f &&
-            typeof f.url === 'string' &&
-            isSafePublicHttpUrl(f.url) &&
-            typeof f.mimeType === 'string' &&
-            f.mimeType.startsWith('video/')
-        );
-        if (directVideo.length === 0) return null;
+    for (const cand of candidates) {
+        try {
+            const headers = {
+                'Content-Type': 'application/json',
+                'User-Agent': cand.ua,
+                'X-YouTube-Client-Name': cand.clientId,
+                'X-YouTube-Client-Version': cand.version,
+                'Accept-Language': 'en-US,en;q=0.9'
+            };
+            if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
 
-        const mp4Avc = directVideo.filter(f => /video\/mp4/i.test(f.mimeType) && /avc1/i.test(f.mimeType));
-        const preferred = mp4Avc.length > 0 ? mp4Avc : directVideo;
-        const withinCap = preferred.filter(f => (f.height || 0) > 0 && (f.height || 0) <= maxHeight);
-        const sorted = (withinCap.length > 0 ? withinCap : preferred).sort((a, b) => (b.height || 0) - (a.height || 0));
-        const chosen = sorted[0];
-        if (!chosen || !chosen.url) return null;
+            const resp = await ytFetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ videoId, context: { client: cand.client } }),
+                timeoutMs: 8000
+            });
+            if (!resp.ok) {
+                if (diag) diag.push(`${cand.label}:http_${resp.status}`);
+                continue;
+            }
+            const data = await resp.json();
 
-        return {
-            url: chosen.url,
-            userAgent: YT_IOS_PRODUCER_UA,
-            width: chosen.width || 0,
-            height: chosen.height || 0,
-            itag: chosen.itag || 0,
-            viaProxy: Boolean(resp.viaProxy),
-            client: 'IOS_PRODUCER'
-        };
-    } catch (e) {
-        return null;
+            // Opportunistically cache storyboard spec if present
+            const sbSpec = data?.storyboards?.playerStoryboardSpecRenderer?.spec;
+            if (sbSpec) {
+                const parsedSb = parseStoryboardSpecString(sbSpec);
+                if (parsedSb) setBoundedStoryboardCache(videoId, parsedSb);
+            }
+
+            const status = data?.playabilityStatus?.status || 'UNKNOWN';
+            if (status !== 'OK') {
+                const reason = String(data?.playabilityStatus?.reason || '').slice(0, 80);
+                if (diag) diag.push(`${cand.label}:${status}${reason ? `(${reason})` : ''}[proxy=${Boolean(resp.viaProxy)}]`);
+                continue;
+            }
+
+            const prog = Array.isArray(data?.streamingData?.formats) ? data.streamingData.formats : [];
+            const adaptive = Array.isArray(data?.streamingData?.adaptiveFormats) ? data.streamingData.adaptiveFormats : [];
+            const pool = needAudio ? prog : [...adaptive, ...prog];
+
+            const directVideo = pool.filter(f =>
+                f &&
+                typeof f.url === 'string' &&
+                isSafePublicHttpUrl(f.url) &&
+                typeof f.mimeType === 'string' &&
+                f.mimeType.startsWith('video/')
+            );
+            if (directVideo.length === 0) {
+                if (diag) diag.push(`${cand.label}:no_direct_video`);
+                continue;
+            }
+
+            const mp4Avc = directVideo.filter(f => /video\/mp4/i.test(f.mimeType) && /avc1/i.test(f.mimeType));
+            const preferred = mp4Avc.length > 0 ? mp4Avc : directVideo;
+            const withinCap = preferred.filter(f => (f.height || 0) > 0 && (f.height || 0) <= maxHeight);
+            const sorted = (withinCap.length > 0 ? withinCap : preferred).sort((a, b) => (b.height || 0) - (a.height || 0));
+            const chosen = sorted[0];
+            if (!chosen || !chosen.url) continue;
+
+            return {
+                url: chosen.url,
+                userAgent: cand.ua,
+                width: chosen.width || 0,
+                height: chosen.height || 0,
+                itag: chosen.itag || 0,
+                viaProxy: Boolean(resp.viaProxy),
+                client: cand.label
+            };
+        } catch (e) {
+            if (diag) diag.push(`${cand.label}:err(${String(e.message || '').slice(0, 60)})`);
+        }
     }
+    return null;
 }
 
 async function getYouTubeStoryboard(videoId, { skipYtdlp = false } = {}) {
@@ -2950,6 +3062,7 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
 
         let hitBotWall = false;
         let timedOutWithCookies = false;
+        const diag = [];
         const cookiesPath = path.join(__dirname, 'cookies.txt');
         const cookiesFlag = getCookiesFlag('https://www.youtube.com');
         const hasCookies = Boolean(cookiesFlag && fs.existsSync(cookiesPath));
@@ -2965,15 +3078,16 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
                 return await runFfmpegExtractFromStream(cachedStream.url, cachedStream.userAgent, cachedStream.sourceTag || 'direct-stream', label, Boolean(cachedStream.viaProxy));
             } catch (cacheErr) {
                 ytStreamCache.delete(videoId);
+                diag.push(`cached_ffmpeg:${String(cacheErr.message || '').slice(0, 70)}`);
                 console.warn(`[Frame Extract Notice]: Cached stream URL failed (${cacheErr.message}). Re-resolving...`);
             }
         }
 
-        // Stage 1: Fast cookieless InnerTube IOS_PRODUCER (~150ms, direct 1080p/720p H.264 MP4, zero cookies / zero yt-dlp)
+        // Stage 1: Fast cookieless InnerTube (IOS_PRODUCER -> VISIONOS, direct 1080p/720p H.264 MP4)
         try {
-            const directYt = await fetchYouTubeDirectStreamViaInnerTube(videoId, { maxHeight: 1080, needAudio: false });
+            const directYt = await fetchYouTubeDirectStreamViaInnerTube(videoId, { maxHeight: 1080, needAudio: false, diag });
             if (directYt && directYt.url) {
-                console.log(`[Frame Extract] InnerTube IOS_PRODUCER resolved ${directYt.width}x${directYt.height} MP4 (itag ${directYt.itag}, viaProxy=${directYt.viaProxy}) for ${videoId} at ${tsFormatted}...`);
+                console.log(`[Frame Extract] InnerTube ${directYt.client} resolved ${directYt.width}x${directYt.height} MP4 (itag ${directYt.itag}, viaProxy=${directYt.viaProxy}) for ${videoId} at ${tsFormatted}...`);
                 setBoundedCache(ytStreamCache, videoId, {
                     url: directYt.url,
                     userAgent: directYt.userAgent,
@@ -2992,7 +3106,8 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
             }
         } catch (itErr) {
             ytStreamCache.delete(videoId);
-            console.warn(`[Frame Extract Notice]: InnerTube IOS_PRODUCER failed (${itErr.message}). Falling back to yt-dlp...`);
+            diag.push(`innertube_ffmpeg:${String(itErr.message || '').slice(0, 90)}`);
+            console.warn(`[Frame Extract Notice]: InnerTube stream failed (${itErr.message}). Falling back to yt-dlp...`);
         }
 
         // Stage 2: yt-dlp -g with 2026.12 modern clients & video-only-friendly MP4 format selector
@@ -3038,6 +3153,7 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
                 } catch (attErr) {
                     const msg = (attErr.stderr ? attErr.stderr.toString() : attErr.message) || '';
                     const firstErrLine = msg.split(/[\r\n]+/).filter(Boolean).slice(-1)[0] || msg.slice(0, 220);
+                    diag.push(`ytdlp_${att.useCookies ? 'ck' : 'nock'}:${firstErrLine.slice(0, 100)}`);
                     console.warn(`[Frame Extract Attempt Failed] (${att.useCookies ? 'with-cookies' : 'cookieless'}: ${att.clients}): ${firstErrLine}`);
                     if (/not a bot|Sign in to confirm|cookies are no longer valid/i.test(msg)) {
                         hitBotWall = true;
@@ -3061,10 +3177,17 @@ async function extractYouTubeTimestampFrame(videoId, targetSeconds, format = 'jp
             }
         } catch (streamErr) {
             ytStreamCache.delete(videoId);
+            diag.push(`ytdlp_ffmpeg:${String(streamErr.message || '').slice(0, 80)}`);
             console.warn(`[Frame Extract Notice]: Direct stream extraction failed (${streamErr.message}). Trying storyboard fallback...`);
         }
 
-        const sb = await getYouTubeStoryboard(videoId, { skipYtdlp: hitBotWall || timedOutWithCookies });
+        let sb;
+        try {
+            sb = await getYouTubeStoryboard(videoId, { skipYtdlp: hitBotWall || timedOutWithCookies });
+        } catch (sbErr) {
+            sbErr.diag = diag;
+            throw sbErr;
+        }
 
         let sheetUrl = '';
         let cropX = 0;
@@ -3254,7 +3377,7 @@ const server = http.createServer((req, res) => {
                     active: warpState.active,
                     mode: warpState.mode,
                     colo: warpState.colo || '',
-                    exitIp: warpState.exitIp ? warpState.exitIp.replace(/\.\d+$/, '.x') : '',
+                    exitIp: warpState.exitIp ? warpState.exitIp.replace(/(\.\d+|:[0-9a-fA-F]+)$/, '.x') : '',
                     lastError: warpState.active ? '' : warpState.lastError
                 },
                 gpuEncoder: {
@@ -4662,7 +4785,8 @@ const server = http.createServer((req, res) => {
                                 fallbackUrl: `https://img.youtube.com/vi/${ytId}/hqdefault.jpg`,
                                 timestamp: '00:00:00',
                                 filename: `${cleanTitle}_default_cover.jpg`,
-                                errorNotice: friendlyMsg
+                                errorNotice: friendlyMsg,
+                                diag: Array.isArray(err.diag) ? err.diag : []
                             }));
                         }
                     }
