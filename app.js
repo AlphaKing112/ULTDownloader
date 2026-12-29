@@ -129,6 +129,13 @@ document.addEventListener('DOMContentLoaded', () => {
             icon: 'fa-solid fa-hard-drive',
             btnText: 'Run Robocopy HDD Sync',
             tip: 'Mirrors local export clips folder to external HDD drive with error retries.'
+        },
+        'tab-emote-fetcher': {
+            title: 'VOD Emote Fetcher',
+            optionBadge: 'MediaPipe AI',
+            icon: 'fa-regular fa-face-laugh-squint',
+            btnText: 'Scan VOD for Emote Faces',
+            tip: 'Scans VOD frames for peak facial expressions using MediaPipe 52-Blendshapes and exports Twitch emotes.'
         }
     };
 
@@ -224,6 +231,7 @@ document.addEventListener('DOMContentLoaded', () => {
             'tab-quick-download': 'quick-url',
             'tab-section-clipper': 'section-url',
             'tab-multi-section': 'multi-url',
+            'tab-emote-fetcher': 'emote-url',
             'tab-silence-cutter': 'silence-url',
             'tab-yt-tags': 'tags-url',
             'tab-yt-thumbnail': 'thumb-url'
@@ -308,13 +316,31 @@ document.addEventListener('DOMContentLoaded', () => {
             mobileToolDropdown.value = activeTabId;
         }
 
-        // Auto-sync active link into Tags & Transcript if empty so user doesn't have to re-paste
+        // Auto-sync active link into Tags & Transcript or Emote Fetcher if empty so user doesn't have to re-paste
         if (activeTabId === 'tab-yt-tags') {
             const tagsInput = document.getElementById('tags-url');
             if (tagsInput && !tagsInput.value.trim()) {
                 const candidate = getPreferredActiveUrl();
                 if (candidate && /^https?:\/\//i.test(candidate)) {
                     tagsInput.value = candidate;
+                }
+            }
+        } else if (activeTabId === 'tab-emote-fetcher') {
+            const emoteInput = document.getElementById('emote-url');
+            const candidate = getPreferredActiveUrl();
+            if (emoteInput && !emoteInput.value.trim() && candidate && /^https?:\/\//i.test(candidate)) {
+                emoteInput.value = candidate;
+            }
+            if (typeof syncEmoteRangeFromTimeline === 'function') {
+                const eStart = document.getElementById('emote-start');
+                const eEnd = document.getElementById('emote-end');
+                if (eStart && eEnd && eStart.value === '00:00:00' && eEnd.value === '00:02:00') {
+                    const sVal = document.getElementById('section-start')?.value.trim();
+                    const endVal = document.getElementById('section-end')?.value.trim();
+                    if (sVal && endVal && (sVal !== '00:00:00' || endVal !== '00:01:00')) {
+                        eStart.value = sVal;
+                        eEnd.value = endVal;
+                    }
                 }
             }
         }
@@ -2008,6 +2034,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 cmd = `robocopy "${src}" "${dest}" ${flags}`;
                 break;
             }
+
+            case 'tab-emote-fetcher': {
+                const url = document.getElementById('emote-url')?.value.trim() || getPreferredActiveUrl() || '<VIDEO_URL>';
+                const scope = document.getElementById('emote-scan-scope')?.value || 'range';
+                const start = document.getElementById('emote-start')?.value.trim() || '00:00:00';
+                const end = document.getElementById('emote-end')?.value.trim() || '00:02:00';
+                const cam = document.getElementById('emote-cam-region')?.value || 'full';
+                const budget = document.getElementById('emote-frame-budget')?.value || '60';
+                cmd = `POST /api/emote-sample-frames { url: "${url}", scope: "${scope}", range: "${start}-${end}", camRegion: "${cam}", maxFrames: ${budget} } -> Browser MediaPipe 52-Blendshapes`;
+                break;
+            }
         }
 
         return cmd;
@@ -2053,12 +2090,14 @@ document.addEventListener('DOMContentLoaded', () => {
     let clipTimelineViewStart = 0;
     let clipTimelineViewEnd = 0;
     let clipTimelineDragState = null;
+    let activeTwitchHeatmap = null; // { vodId, duration, maxRate, avgRate, buckets, peaks }
 
     function getActiveTabUrlInputId() {
         const tabUrlMap = {
             'tab-quick-download': 'quick-url',
             'tab-section-clipper': 'section-url',
             'tab-multi-section': 'multi-url',
+            'tab-emote-fetcher': 'emote-url',
             'tab-silence-cutter': 'silence-url',
             'tab-yt-tags': 'tags-url',
             'tab-yt-thumbnail': 'thumb-url'
@@ -2072,7 +2111,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const tabVal = document.getElementById(tabInputId)?.value.trim();
             if (tabVal && tabVal.length > 10) return tabVal;
         }
-        const urlInputIds = ['section-url', 'quick-url', 'multi-url', 'silence-url', 'tags-url', 'thumb-url'];
+        const urlInputIds = ['section-url', 'emote-url', 'quick-url', 'multi-url', 'silence-url', 'tags-url', 'thumb-url'];
         for (const id of urlInputIds) {
             const elem = document.getElementById(id);
             if (elem && elem.value.trim().length > 10) {
@@ -2245,6 +2284,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (mediaPlayerCard) mediaPlayerCard.classList.remove('hidden');
             syncMediaStageEmptyVisibility();
+            clearTwitchChatHeatmap();
             if (playerTitle) playerTitle.textContent = `YouTube Player (ID: ${ytId})`;
             if (playerIcon) playerIcon.className = 'fa-brands fa-youtube player-icon yt';
 
@@ -2306,6 +2346,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (vodMatch && vodMatch[1]) {
                 const vodId = vodMatch[1];
+                loadTwitchChatHeatmap(vodId);
                 if (playerContainer) {
                     playerContainer.innerHTML = `<div id="twitch-player-target" style="width:100%;height:100%;"></div>`;
                 }
@@ -2332,6 +2373,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     });
                 }
             } else if (clipMatch && clipMatch[1]) {
+                clearTwitchChatHeatmap();
                 const clipId = clipMatch[1];
                 const fallbackIframe = `https://clips.twitch.tv/embed?clip=${clipId}&parent=${currentHost}&autoplay=false`;
                 if (playerTitle) playerTitle.textContent = `Twitch Clip Player (${clipId})`;
@@ -2386,6 +2428,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (mediaPlayerCard) mediaPlayerCard.classList.remove('hidden');
             syncMediaStageEmptyVisibility();
+            clearTwitchChatHeatmap();
             if (playerIcon) playerIcon.className = 'fa-solid fa-bolt player-icon kick';
             renderClipTimeline();
 
@@ -2440,6 +2483,7 @@ document.addEventListener('DOMContentLoaded', () => {
         stopClipAuditionEnd(false);
         if (mediaPlayerCard) mediaPlayerCard.classList.add('hidden');
         syncMediaStageEmptyVisibility();
+        clearTwitchChatHeatmap();
         if (playerContainer) playerContainer.innerHTML = '';
         activePlayerType = 'none';
         currentEmbeddedMediaId = '';
@@ -3047,7 +3091,1026 @@ document.addEventListener('DOMContentLoaded', () => {
 
         updateClipTimelinePlayheadOnly(getPlayerCurrentTime());
         updateClipTimelineBuffered();
+        renderTwitchHeatmapOnTimeline();
     }
+
+    // --- Twitch VOD Chat-Spike Heatmap on Timeline ---
+    function clearTwitchChatHeatmap() {
+        activeTwitchHeatmap = null;
+        const wrap = document.getElementById('clip-timeline-heatmap-wrap');
+        if (wrap) wrap.classList.add('hidden');
+    }
+
+    async function loadTwitchChatHeatmap(vodId) {
+        if (!vodId || !/^\d{6,16}$/.test(String(vodId))) return;
+        const wrap = document.getElementById('clip-timeline-heatmap-wrap');
+        const statusEl = document.getElementById('tl-heatmap-status-text');
+        const peaksEl = document.getElementById('clip-timeline-peaks-bar');
+        const svgEl = document.getElementById('clip-timeline-heatmap-svg');
+        if (!wrap) return;
+
+        if (activeTwitchHeatmap && activeTwitchHeatmap.vodId === String(vodId)) {
+            wrap.classList.remove('hidden');
+            renderTwitchHeatmapOnTimeline();
+            return;
+        }
+
+        wrap.classList.remove('hidden');
+        if (statusEl) statusEl.textContent = 'Analyzing Twitch chat hype spikes...';
+        if (peaksEl) peaksEl.innerHTML = '';
+        if (svgEl) svgEl.innerHTML = '';
+
+        try {
+            const res = await fetch(`/api/twitch-chat-heatmap?vodId=${encodeURIComponent(vodId)}`);
+            const data = await res.json();
+            if (currentEmbeddedMediaId !== `vod_${vodId}`) return;
+            if (!data || !data.success || !Array.isArray(data.buckets) || data.buckets.length === 0) {
+                wrap.classList.add('hidden');
+                return;
+            }
+            activeTwitchHeatmap = data;
+            if (data.duration > 0 && knownMediaDuration <= 0) {
+                knownMediaDuration = Math.floor(data.duration);
+                knownMediaDurationUrl = lastActiveUrl;
+            }
+            if (statusEl) {
+                statusEl.textContent = `Chat Hype Heatmap · Peak ${Math.round(data.maxRate || 0)} msg/min`;
+            }
+            renderClipTimeline();
+            logToConsole(`[Chat Heatmap] Loaded ${data.buckets.length} chat velocity buckets (${data.peaks.length} hype peaks, max ${Math.round(data.maxRate)} msg/min)!`, 'success');
+        } catch (e) {
+            if (wrap) wrap.classList.add('hidden');
+        }
+    }
+
+    window.jumpToChatHeatmapPeak = function(offsetSec, topToken = '') {
+        const peak = Math.max(0, Math.floor(Number(offsetSec) || 0));
+        // Jump 10s BEFORE chat explodes so you catch the actual streamer moment that triggered chat
+        const jumpSec = Math.max(0, peak - 10);
+        const startSec = Math.max(0, peak - 12);
+        const totalDur = getPlayerDuration() || activeTwitchHeatmap?.duration || (peak + 60);
+        const endSec = Math.min(Math.floor(totalDur), peak + 35);
+
+        manualStartEditActive = true;
+        if (playerBrowseSyncMode !== 'off') setPlayerBrowseSyncMode('off', { silent: true });
+        if (sectionStartInput) sectionStartInput.value = formatSecondsToHHMMSS(startSec);
+        if (sectionEndInput) sectionEndInput.value = formatSecondsToHHMMSS(Math.max(startSec + 5, endSec));
+        updateSectionDurationDisplay();
+        syncSectionTimesToTranscript();
+        updateGeneratedCommand();
+        seekAndPlayPlayer(jumpSec);
+        logToConsole(`[Chat Peak] Jumped to ${formatSecondsToHHMMSS(jumpSec)} (10s before "${topToken || 'Hype'}" chat spike at ${formatSecondsToHHMMSS(peak)}) & framed IN/OUT markers!`, 'success');
+    };
+
+    function renderTwitchHeatmapOnTimeline() {
+        const wrap = document.getElementById('clip-timeline-heatmap-wrap');
+        const svgEl = document.getElementById('clip-timeline-heatmap-svg');
+        const peaksEl = document.getElementById('clip-timeline-peaks-bar');
+        const graphEl = document.getElementById('clip-timeline-heatmap-graph');
+        if (!wrap || !svgEl) return;
+
+        if (!activeTwitchHeatmap || !Array.isArray(activeTwitchHeatmap.buckets) || !activeTwitchHeatmap.buckets.length) {
+            wrap.classList.add('hidden');
+            return;
+        }
+        wrap.classList.remove('hidden');
+
+        const viewStart = clipTimelineViewStart || 0;
+        const viewEnd = Math.max(viewStart + 1, clipTimelineViewEnd || activeTwitchHeatmap.duration || 1);
+        const span = Math.max(1, viewEnd - viewStart);
+        const W = 1000;
+        const H = 34;
+
+        const pts = [];
+        for (const b of activeTwitchHeatmap.buckets) {
+            const x = ((b.offsetSec - viewStart) / span) * W;
+            const y = H - 3 - Math.max(0, Math.min(1, b.normalized || 0)) * (H - 8);
+            pts.push({ x, y, b });
+        }
+
+        // Build smooth area path clipped cleanly inside SVG viewport
+        let lineD = '';
+        let areaD = '';
+        if (pts.length >= 2) {
+            lineD = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+            for (let i = 1; i < pts.length; i++) {
+                const prev = pts[i - 1];
+                const cur = pts[i];
+                const mx = ((prev.x + cur.x) / 2).toFixed(1);
+                lineD += ` Q ${prev.x.toFixed(1)} ${prev.y.toFixed(1)}, ${mx} ${((prev.y + cur.y) / 2).toFixed(1)}`;
+            }
+            const last = pts[pts.length - 1];
+            lineD += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
+            areaD = `${lineD} L ${last.x.toFixed(1)} ${H} L ${pts[0].x.toFixed(1)} ${H} Z`;
+        }
+
+        const peakDots = (activeTwitchHeatmap.peaks || []).map(p => {
+            const px = ((p.offsetSec - viewStart) / span) * W;
+            if (px < -10 || px > W + 10) return '';
+            const py = H - 3 - Math.max(0, Math.min(1, p.normalized || 0.8)) * (H - 8);
+            return `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="4.2" fill="#f97316" stroke="#fff" stroke-width="1.4" />`;
+        }).join('');
+
+        svgEl.innerHTML = `
+            <defs>
+                <linearGradient id="tlHeatFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#f97316" stop-opacity="0.72" />
+                    <stop offset="55%" stop-color="#9146ff" stop-opacity="0.42" />
+                    <stop offset="100%" stop-color="#9146ff" stop-opacity="0.06" />
+                </linearGradient>
+                <linearGradient id="tlHeatStroke" x1="0" y1="0" x2="1" y2="0">
+                    <stop offset="0%" stop-color="#a855f7" />
+                    <stop offset="50%" stop-color="#f97316" />
+                    <stop offset="100%" stop-color="#ec4899" />
+                </linearGradient>
+            </defs>
+            ${areaD ? `<path d="${areaD}" fill="url(#tlHeatFill)" />` : ''}
+            ${lineD ? `<path d="${lineD}" fill="none" stroke="url(#tlHeatStroke)" stroke-width="2" />` : ''}
+            ${peakDots}
+        `;
+
+        if (peaksEl && !peaksEl.dataset.vodId || peaksEl?.dataset.vodId !== activeTwitchHeatmap.vodId) {
+            if (peaksEl) {
+                peaksEl.dataset.vodId = activeTwitchHeatmap.vodId;
+                const peakChips = (activeTwitchHeatmap.peaks || []).slice(0, 5).map(p => `
+                    <button type="button" class="tl-peak-chip" onclick="jumpToChatHeatmapPeak(${p.offsetSec}, '${escapeAttr(p.topToken || 'Hype')}')" title="Jump to ${p.timeStr} (${Math.round(p.ratePerMin)} msg/min · Top: ${escapeAttr(p.topToken || 'Hype')})">
+                        <span>🔥 ${p.timeStr}</span>
+                        <span class="peak-tok">${escapeHtml(p.topToken || '')}</span>
+                    </button>
+                `).join('');
+                peaksEl.innerHTML = peakChips || '<span style="font-size:10px;color:var(--text-muted);">Steady chat activity</span>';
+            }
+        }
+
+        if (graphEl && !graphEl.dataset.boundClick) {
+            graphEl.dataset.boundClick = '1';
+            graphEl.addEventListener('click', (ev) => {
+                if (!activeTwitchHeatmap) return;
+                const rect = graphEl.getBoundingClientRect();
+                const ratio = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+                const vs = clipTimelineViewStart || 0;
+                const ve = Math.max(vs + 1, clipTimelineViewEnd || activeTwitchHeatmap.duration || 1);
+                const clickedSec = Math.floor(vs + ratio * (ve - vs));
+                // Find nearest bucket token for helpful log
+                let nearestTok = '';
+                let bestDist = Infinity;
+                for (const b of activeTwitchHeatmap.buckets) {
+                    const d = Math.abs(b.offsetSec - clickedSec);
+                    if (d < bestDist) { bestDist = d; nearestTok = b.topToken || ''; }
+                }
+                jumpToChatHeatmapPeak(clickedSec, nearestTok);
+            });
+        }
+    }
+
+    // --- VOD Emote Fetcher & Built-In Twitch Emote Studio (Browser MediaPipe WebGL 52-Blendshapes) ---
+    const EMOTE_ARCHETYPES = {
+        pog:   { id: 'pog',   label: '😲 Pog / Shock', short: 'Pog' },
+        laugh: { id: 'laugh', label: '😂 Laugh / KEKW', short: 'KEKW' },
+        rage:  { id: 'rage',  label: '😡 Rage', short: 'Rage' },
+        sadge: { id: 'sadge', label: '😢 Sadge', short: 'Sadge' },
+        sus:   { id: 'sus',   label: '🤨 Sus', short: 'Sus' },
+        smug:  { id: 'smug',  label: '😏 Smug', short: 'Smug' },
+        kiss:  { id: 'kiss',  label: '😗 Ooo / Kiss', short: 'Kiss' }
+    };
+
+    let mpVisionModule = null;
+    let mpFilesetResolver = null;
+    let mpFaceLandmarker = null;
+    let mpSelfieSegmenter = null;
+    let activeEmoteScanController = null;
+    let emoteCandidates = [];
+    let activeEmoteFilter = 'all';
+    let selectedEmoteCandidate = null;
+    let emoteBgRemovalEnabled = false;
+    let emoteOutlineColor = 'none';
+    let emoteBgMaskCacheKey = '';
+    let emoteBgCutoutCanvasCache = null;
+    let emoteSourceUrl = '';
+    let emoteSourceCamRegion = 'full';
+
+    async function ensureMediaPipeBase() {
+        if (!mpVisionModule) {
+            mpVisionModule = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm');
+        }
+        if (!mpFilesetResolver) {
+            mpFilesetResolver = await mpVisionModule.FilesetResolver.forVisionTasks(
+                'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+            );
+        }
+        return { mpVisionModule, mpFilesetResolver };
+    }
+
+    async function ensureMediaPipeFaceLandmarker() {
+        if (mpFaceLandmarker) return mpFaceLandmarker;
+        const { mpVisionModule: mp, mpFilesetResolver: vision } = await ensureMediaPipeBase();
+        const modelUrl = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+        try {
+            mpFaceLandmarker = await mp.FaceLandmarker.createFromOptions(vision, {
+                baseOptions: { modelAssetPath: modelUrl, delegate: 'GPU' },
+                outputFaceBlendshapes: true,
+                runningMode: 'IMAGE',
+                numFaces: 2
+            });
+        } catch (gpuErr) {
+            mpFaceLandmarker = await mp.FaceLandmarker.createFromOptions(vision, {
+                baseOptions: { modelAssetPath: modelUrl, delegate: 'CPU' },
+                outputFaceBlendshapes: true,
+                runningMode: 'IMAGE',
+                numFaces: 2
+            });
+        }
+        return mpFaceLandmarker;
+    }
+
+    async function ensureMediaPipeSelfieSegmenter() {
+        if (mpSelfieSegmenter) return mpSelfieSegmenter;
+        const { mpVisionModule: mp, mpFilesetResolver: vision } = await ensureMediaPipeBase();
+        const segUrl = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+        try {
+            mpSelfieSegmenter = await mp.ImageSegmenter.createFromOptions(vision, {
+                baseOptions: { modelAssetPath: segUrl, delegate: 'GPU' },
+                runningMode: 'IMAGE',
+                outputCategoryMask: false,
+                outputConfidenceMasks: true
+            });
+        } catch (gpuErr) {
+            mpSelfieSegmenter = await mp.ImageSegmenter.createFromOptions(vision, {
+                baseOptions: { modelAssetPath: segUrl, delegate: 'CPU' },
+                runningMode: 'IMAGE',
+                outputCategoryMask: false,
+                outputConfidenceMasks: true
+            });
+        }
+        return mpSelfieSegmenter;
+    }
+
+    function loadImageFromDataUrl(dataUrl) {
+        return new Promise((resolve, reject) => {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => resolve(img);
+            img.onerror = () => reject(new Error('Failed loading sampled frame'));
+            img.src = dataUrl;
+        });
+    }
+
+    function computeFaceSharpness(img, box) {
+        const c = document.createElement('canvas');
+        const sz = 64;
+        c.width = sz;
+        c.height = sz;
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, box.x, box.y, box.size, box.size, 0, 0, sz, sz);
+        const data = ctx.getImageData(0, 0, sz, sz).data;
+        const gray = new Float32Array(sz * sz);
+        for (let i = 0; i < sz * sz; i++) {
+            gray[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+        }
+        let sum = 0, sumSq = 0, count = 0;
+        for (let y = 1; y < sz - 1; y++) {
+            for (let x = 1; x < sz - 1; x++) {
+                const idx = y * sz + x;
+                const lap = -4 * gray[idx] + gray[idx - 1] + gray[idx + 1] + gray[idx - sz] + gray[idx + sz];
+                sum += lap;
+                sumSq += lap * lap;
+                count++;
+            }
+        }
+        const mean = sum / Math.max(1, count);
+        return Math.max(0, (sumSq / Math.max(1, count)) - mean * mean);
+    }
+
+    function classifyBlendshapesForEmote(categories) {
+        const bs = {};
+        for (const cat of (categories || [])) {
+            bs[cat.categoryName] = Number(cat.score) || 0;
+        }
+        const g = (k) => bs[k] || 0;
+        const smileAvg = (g('mouthSmileLeft') + g('mouthSmileRight')) / 2;
+        const smileDiff = Math.abs(g('mouthSmileLeft') - g('mouthSmileRight'));
+        const eyeWideAvg = (g('eyeWideLeft') + g('eyeWideRight')) / 2;
+        const cheekSquintAvg = (g('cheekSquintLeft') + g('cheekSquintRight')) / 2;
+        const browDownAvg = (g('browDownLeft') + g('browDownRight')) / 2;
+        const noseSneerAvg = (g('noseSneerLeft') + g('noseSneerRight')) / 2;
+        const mouthUpperAvg = (g('mouthUpperUpLeft') + g('mouthUpperUpRight')) / 2;
+        const frownAvg = (g('mouthFrownLeft') + g('mouthFrownRight')) / 2;
+        const browOuterDiff = Math.abs(g('browOuterUpLeft') - g('browOuterUpRight'));
+        const eyeSquintAvg = (g('eyeSquintLeft') + g('eyeSquintRight')) / 2;
+        const sideLook = Math.max(g('eyeLookOutLeft'), g('eyeLookOutRight'), g('eyeLookInLeft'), g('eyeLookInRight'));
+
+        const scores = {
+            pog:   g('jawOpen') * 0.48 + eyeWideAvg * 0.34 + g('browInnerUp') * 0.18,
+            laugh: smileAvg * 0.46 + cheekSquintAvg * 0.30 + g('jawOpen') * 0.24,
+            rage:  browDownAvg * 0.42 + noseSneerAvg * 0.24 + g('jawOpen') * 0.18 + mouthUpperAvg * 0.16,
+            sadge: g('browInnerUp') * 0.42 + frownAvg * 0.40 + g('mouthPucker') * 0.18,
+            sus:   browOuterDiff * 0.40 + eyeSquintAvg * 0.28 + sideLook * 0.32,
+            smug:  smileDiff * 0.50 + Math.max(g('mouthSmileLeft'), g('mouthSmileRight')) * 0.28 + Math.max(g('browOuterUpLeft'), g('browOuterUpRight')) * 0.22,
+            kiss:  g('mouthPucker') * 0.65 + g('mouthFunnel') * 0.35
+        };
+
+        let bestKey = 'pog';
+        let bestScore = 0;
+        for (const [k, sc] of Object.entries(scores)) {
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestKey = k;
+            }
+        }
+        return { archetype: bestKey, rawScore: bestScore, scores };
+    }
+
+    function computeSquareFaceCrop(landmarks, imgW, imgH) {
+        let minX = 1, maxX = 0, minY = 1, maxY = 0;
+        for (const pt of landmarks) {
+            if (pt.x < minX) minX = pt.x;
+            if (pt.x > maxX) maxX = pt.x;
+            if (pt.y < minY) minY = pt.y;
+            if (pt.y > maxY) maxY = pt.y;
+        }
+        const fw = Math.max(0.01, (maxX - minX) * imgW);
+        const fh = Math.max(0.01, (maxY - minY) * imgH);
+        const cx = ((minX + maxX) / 2) * imgW;
+        // Shift slightly upward to capture forehead/hair nicely for Twitch emotes
+        const cy = ((minY + maxY) / 2) * imgH - fh * 0.08;
+        const size = Math.min(Math.min(imgW, imgH), Math.max(fw, fh) * 1.65);
+        const x = Math.max(0, Math.min(imgW - size, cx - size / 2));
+        const y = Math.max(0, Math.min(imgH - size, cy - size / 2));
+        return {
+            x, y, size, imgW, imgH,
+            faceWidthRatio: fw / Math.max(1, imgW)
+        };
+    }
+
+    function createFaceThumbDataUrl(img, box, size = 160) {
+        const c = document.createElement('canvas');
+        c.width = size;
+        c.height = size;
+        const ctx = c.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, box.x, box.y, box.size, box.size, 0, 0, size, size);
+        return c.toDataURL('image/jpeg', 0.88);
+    }
+
+    window.updateEmoteScopeUI = function() {
+        const scope = document.getElementById('emote-scan-scope')?.value || 'range';
+        const row = document.getElementById('emote-range-row');
+        if (row) row.style.opacity = scope === 'vod_smart' ? '0.65' : '1';
+        updateGeneratedCommand();
+    };
+
+    window.syncEmoteRangeFromTimeline = function() {
+        const sVal = document.getElementById('section-start')?.value.trim();
+        const eVal = document.getElementById('section-end')?.value.trim();
+        const eStart = document.getElementById('emote-start');
+        const eEnd = document.getElementById('emote-end');
+        if (eStart && sVal) eStart.value = sVal;
+        if (eEnd && eVal) eEnd.value = eVal;
+        const sUrl = document.getElementById('section-url')?.value.trim() || getPreferredActiveUrl();
+        const eUrl = document.getElementById('emote-url');
+        if (eUrl && sUrl) eUrl.value = sUrl;
+        updateGeneratedCommand();
+        logToConsole(`[Emote Fetcher] Synced VOD & range (${eStart?.value} → ${eEnd?.value}) from timeline!`, 'info');
+    };
+
+    window.closeEmoteStudioCard = function() {
+        cancelEmoteScan();
+        document.getElementById('emote-studio-card')?.classList.add('hidden');
+    };
+
+    window.cancelEmoteScan = function() {
+        if (activeEmoteScanController) {
+            try { activeEmoteScanController.abort(); } catch (e) {}
+            activeEmoteScanController = null;
+        }
+        document.getElementById('btn-cancel-emote-scan')?.classList.add('hidden');
+    };
+
+    function updateEmoteCandidateBadges() {
+        const total = emoteCandidates.length;
+        const foundBadge = document.getElementById('emote-found-count-badge');
+        const navBadge = document.getElementById('nav-emote-count-badge');
+        if (foundBadge) foundBadge.textContent = `${total} expression${total === 1 ? '' : 's'}`;
+        if (navBadge) {
+            navBadge.textContent = String(total);
+            navBadge.classList.toggle('hidden', total === 0);
+        }
+    }
+
+    function renderEmoteCandidatesGrid() {
+        const grid = document.getElementById('emote-candidates-grid');
+        if (!grid) return;
+        const filtered = activeEmoteFilter === 'all'
+            ? emoteCandidates
+            : emoteCandidates.filter(c => c.archetype === activeEmoteFilter);
+
+        if (filtered.length === 0) {
+            grid.innerHTML = `<div class="emote-cand-empty">No ${activeEmoteFilter === 'all' ? 'expressive face frames' : (EMOTE_ARCHETYPES[activeEmoteFilter]?.label || activeEmoteFilter) + ' frames'} matched yet. Try scanning a different segment or selecting your streamer's webcam corner.</div>`;
+            return;
+        }
+
+        grid.innerHTML = filtered.map(c => {
+            const meta = EMOTE_ARCHETYPES[c.archetype] || { label: '✨ Reaction' };
+            const isSel = selectedEmoteCandidate && selectedEmoteCandidate.id === c.id;
+            const pct = Math.min(99, Math.max(15, Math.round(c.displayScore * 100)));
+            return `
+                <div class="emote-cand-card${isSel ? ' selected' : ''}" data-cand-id="${escapeAttr(c.id)}" onclick="selectEmoteCandidate('${escapeAttr(c.id)}')">
+                    <div class="emote-cand-thumb">
+                        <img src="${escapeAttr(c.thumbUrl)}" alt="${escapeAttr(meta.label)}">
+                        <span class="emote-cand-score">${pct}%</span>
+                        <span class="emote-cand-ts">${escapeHtml(c.timeStr)}</span>
+                    </div>
+                    <div class="emote-cand-info">
+                        <span>${meta.label}</span>
+                        <i class="fa-solid fa-wand-magic-sparkles" style="color:var(--accent-purple-light);font-size:11px;"></i>
+                    </div>
+                </div>`;
+        }).join('');
+    }
+
+    window.filterEmoteCandidates = function(exprKey = 'all') {
+        activeEmoteFilter = exprKey;
+        document.querySelectorAll('#emote-filter-pills .emote-filter-pill').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.expr === exprKey);
+        });
+        renderEmoteCandidatesGrid();
+    };
+
+    function mergeEmoteCandidate(cand) {
+        // Deduplicate adjacent frames of the same expression within 2.5s — keep only the single sharpest peak
+        const existingIdx = emoteCandidates.findIndex(
+            e => e.archetype === cand.archetype && Math.abs(e.timestampSec - cand.timestampSec) <= 2.5
+        );
+        if (existingIdx !== -1) {
+            if (cand.rankScore > emoteCandidates[existingIdx].rankScore) {
+                emoteCandidates[existingIdx] = cand;
+            }
+        } else {
+            emoteCandidates.push(cand);
+        }
+        emoteCandidates.sort((a, b) => b.rankScore - a.rankScore);
+        if (emoteCandidates.length > 36) emoteCandidates = emoteCandidates.slice(0, 36);
+        updateEmoteCandidateBadges();
+        renderEmoteCandidatesGrid();
+    }
+
+    window.startVodEmoteScan = async function() {
+        const urlInput = document.getElementById('emote-url');
+        let url = (urlInput?.value || '').trim() || getPreferredActiveUrl();
+        if (!url || !/^https?:\/\//i.test(url)) {
+            logToConsole('[Emote Fetcher] Please paste or load a Twitch, Kick, or YouTube VOD URL first.', 'error');
+            return;
+        }
+        if (urlInput && !urlInput.value.trim()) urlInput.value = url;
+
+        const scope = document.getElementById('emote-scan-scope')?.value || 'range';
+        const camRegion = document.getElementById('emote-cam-region')?.value || 'full';
+        const maxFrames = parseInt(document.getElementById('emote-frame-budget')?.value || '60', 10) || 60;
+        let startStr = (document.getElementById('emote-start')?.value || '00:00:00').trim();
+        let endStr = (document.getElementById('emote-end')?.value || '00:02:00').trim();
+        let priorityTimestamps = [];
+
+        if (scope === 'vod_smart') {
+            const totalDur = Math.floor(getPlayerDuration() || activeTwitchHeatmap?.duration || 0);
+            if (totalDur > 60) {
+                startStr = '00:00:00';
+                endStr = formatSecondsToHHMMSS(totalDur);
+            }
+            if (activeTwitchHeatmap && Array.isArray(activeTwitchHeatmap.peaks) && activeTwitchHeatmap.peaks.length > 0) {
+                priorityTimestamps = activeTwitchHeatmap.peaks.map(p => Math.max(0, p.offsetSec - 6));
+            }
+        }
+
+        const card = document.getElementById('emote-studio-card');
+        const progWrap = document.getElementById('emote-scan-progress-wrap');
+        const statusEl = document.getElementById('emote-scan-status');
+        const pctEl = document.getElementById('emote-scan-pct');
+        const barFill = document.getElementById('emote-scan-bar-fill');
+        const cancelBtn = document.getElementById('btn-cancel-emote-scan');
+
+        emoteSourceUrl = url;
+        emoteSourceCamRegion = camRegion;
+        emoteCandidates = [];
+        selectedEmoteCandidate = null;
+        activeEmoteFilter = 'all';
+        document.getElementById('emote-editor-panel')?.classList.add('hidden');
+        filterEmoteCandidates('all');
+        updateEmoteCandidateBadges();
+
+        cancelEmoteScan();
+        activeEmoteScanController = new AbortController();
+
+        if (card) {
+            card.classList.remove('hidden');
+            card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+        if (progWrap) progWrap.classList.remove('hidden');
+        if (cancelBtn) cancelBtn.classList.remove('hidden');
+        if (barFill) barFill.style.width = '5%';
+        if (pctEl) pctEl.textContent = '5%';
+        if (statusEl) statusEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Loading MediaPipe 52-Blendshape Face AI (WebGL)...';
+
+        try {
+            const detector = await ensureMediaPipeFaceLandmarker();
+            if (!activeEmoteScanController || activeEmoteScanController.signal.aborted) return;
+
+            if (statusEl) statusEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Sampling VOD frames from server & scoring expressions live...';
+            if (barFill) barFill.style.width = '12%';
+            if (pctEl) pctEl.textContent = '12%';
+
+            const response = await fetch('/api/emote-sample-frames', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url, start: startStr, end: endStr, maxFrames, camRegion, priorityTimestamps }),
+                signal: activeEmoteScanController.signal
+            });
+
+            if (!response.ok || !response.body) {
+                const errObj = await response.json().catch(() => ({}));
+                throw new Error(errObj.error || `Server responded HTTP ${response.status}`);
+            }
+
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            let processedFrames = 0;
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split('\n');
+                buffer = lines.pop();
+
+                for (const line of lines) {
+                    if (!line.trim()) continue;
+                    let evt;
+                    try { evt = JSON.parse(line.trim()); } catch (e) { continue; }
+
+                    if (evt.type === 'status') {
+                        if (statusEl) statusEl.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${escapeHtml(evt.message || 'Sampling...')}`;
+                    } else if (evt.type === 'error') {
+                        throw new Error(evt.error || 'Frame sampling error');
+                    } else if (evt.type === 'frame' && evt.dataUrl) {
+                        processedFrames += 1;
+                        const pct = Math.min(98, Math.round(12 + (evt.index / Math.max(1, evt.total || maxFrames)) * 86));
+                        if (barFill) barFill.style.width = `${pct}%`;
+                        if (pctEl) pctEl.textContent = `${pct}%`;
+                        if (statusEl) {
+                            statusEl.innerHTML = `<i class="fa-solid fa-brain"></i> Analyzing frame ${evt.index}/${evt.total || maxFrames} (${evt.timeStr}) · ${emoteCandidates.length} expressions found`;
+                        }
+
+                        try {
+                            const img = await loadImageFromDataUrl(evt.dataUrl);
+                            const result = detector.detect(img);
+                            const faceList = result?.faceLandmarks || [];
+                            const bsList = result?.faceBlendshapes || [];
+
+                            let bestFaceIdx = -1;
+                            let bestFaceRatio = 0;
+                            for (let fi = 0; fi < faceList.length; fi++) {
+                                const box = computeSquareFaceCrop(faceList[fi], img.naturalWidth, img.naturalHeight);
+                                // Ignore tiny background/HUD faces (< 6% of sampled frame width)
+                                if (box.faceWidthRatio >= 0.06 && box.faceWidthRatio > bestFaceRatio) {
+                                    bestFaceRatio = box.faceWidthRatio;
+                                    bestFaceIdx = fi;
+                                }
+                            }
+
+                            if (bestFaceIdx !== -1 && bsList[bestFaceIdx]?.categories) {
+                                const box = computeSquareFaceCrop(faceList[bestFaceIdx], img.naturalWidth, img.naturalHeight);
+                                const sharpness = computeFaceSharpness(img, box);
+                                // Reject badly smeared/black frames
+                                if (sharpness >= 18) {
+                                    const classified = classifyBlendshapesForEmote(bsList[bestFaceIdx].categories);
+                                    if (classified.rawScore >= 0.16) {
+                                        const sharpBoost = Math.min(1.25, 0.75 + Math.log10(sharpness + 10) * 0.2);
+                                        const rankScore = classified.rawScore * sharpBoost;
+                                        const displayScore = Math.min(0.99, classified.rawScore * 1.45);
+                                        const thumbUrl = createFaceThumbDataUrl(img, box, 160);
+                                        mergeEmoteCandidate({
+                                            id: `em_${evt.index}_${Math.round(evt.timestampSec * 10)}`,
+                                            timestampSec: evt.timestampSec,
+                                            timeStr: evt.timeStr,
+                                            archetype: classified.archetype,
+                                            rawScore: classified.rawScore,
+                                            displayScore,
+                                            rankScore,
+                                            sharpness,
+                                            box,
+                                            frameDataUrl: evt.dataUrl,
+                                            thumbUrl
+                                        });
+                                    }
+                                }
+                            }
+                        } catch (frameErr) {
+                            // Skip individual corrupted frame cleanly
+                        }
+                    }
+                }
+            }
+
+            if (barFill) barFill.style.width = '100%';
+            if (pctEl) pctEl.textContent = '100%';
+            if (statusEl) {
+                statusEl.innerHTML = `<i class="fa-solid fa-circle-check" style="color:#22c55e;"></i> Scanned ${processedFrames} frames — found ${emoteCandidates.length} peak emote expression${emoteCandidates.length === 1 ? '' : 's'}! Click any face to edit &amp; export.`;
+            }
+            if (emoteCandidates.length > 0) {
+                selectEmoteCandidate(emoteCandidates[0].id);
+            }
+            logToConsole(`[Emote Fetcher] Scan complete: analyzed ${processedFrames} frames and extracted ${emoteCandidates.length} peak expressions!`, 'success');
+        } catch (err) {
+            if (err && err.name === 'AbortError') {
+                if (statusEl) statusEl.innerHTML = `<i class="fa-solid fa-stop" style="color:#f59e0b;"></i> Scan stopped (${emoteCandidates.length} expressions kept).`;
+                logToConsole('[Emote Fetcher] Scan cancelled by user.', 'system');
+            } else {
+                if (statusEl) statusEl.innerHTML = `<i class="fa-solid fa-triangle-exclamation" style="color:#ef4444;"></i> ${escapeHtml(err.message || 'Emote scan failed')}`;
+                logToConsole(`[Emote Fetcher Error] ${err.message}`, 'error');
+            }
+        } finally {
+            activeEmoteScanController = null;
+            if (cancelBtn) cancelBtn.classList.add('hidden');
+        }
+    };
+
+    window.grabCurrentFrameToEmoteStudio = async function() {
+        const url = document.getElementById('emote-url')?.value.trim() || getPreferredActiveUrl();
+        if (!url || !/^https?:\/\//i.test(url)) {
+            logToConsole('[Emote Studio] Load or paste a VOD URL first.', 'error');
+            return;
+        }
+        const curSec = Math.floor(getPlayerCurrentTime() || parseTimestampToSeconds(document.getElementById('emote-start')?.value) || 0);
+        const tsStr = formatSecondsToHHMMSS(curSec);
+        const card = document.getElementById('emote-studio-card');
+        if (card) card.classList.remove('hidden');
+        logToConsole(`[Emote Studio] Grabbing frame at ${tsStr} for Twitch Emote Editor...`, 'info');
+
+        try {
+            const res = await fetch('/api/fetch-thumbnail', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url, timestamp: tsStr, format: 'jpg' })
+            });
+            const data = await res.json();
+            if (!data || !data.success || !data.thumbnailUrl) {
+                throw new Error(data?.error || 'Could not capture frame at this timestamp');
+            }
+            const img = await loadImageFromDataUrl(data.thumbnailUrl);
+            let box = {
+                x: Math.max(0, (img.naturalWidth - Math.min(img.naturalWidth, img.naturalHeight)) / 2),
+                y: Math.max(0, (img.naturalHeight - Math.min(img.naturalWidth, img.naturalHeight)) / 2),
+                size: Math.min(img.naturalWidth, img.naturalHeight),
+                imgW: img.naturalWidth,
+                imgH: img.naturalHeight,
+                faceWidthRatio: 0.4
+            };
+            let archetype = 'pog';
+            let displayScore = 0.85;
+            try {
+                const detector = await ensureMediaPipeFaceLandmarker();
+                const resDet = detector.detect(img);
+                if (resDet?.faceLandmarks?.[0]) {
+                    box = computeSquareFaceCrop(resDet.faceLandmarks[0], img.naturalWidth, img.naturalHeight);
+                    if (resDet?.faceBlendshapes?.[0]?.categories) {
+                        const cls = classifyBlendshapesForEmote(resDet.faceBlendshapes[0].categories);
+                        archetype = cls.archetype;
+                        displayScore = Math.min(0.99, Math.max(0.5, cls.rawScore * 1.45));
+                    }
+                }
+            } catch (e) {}
+
+            emoteSourceUrl = url;
+            emoteSourceCamRegion = 'full';
+            const cand = {
+                id: `manual_${Date.now()}`,
+                timestampSec: curSec,
+                timeStr: tsStr,
+                archetype,
+                rawScore: displayScore,
+                displayScore,
+                rankScore: 10,
+                sharpness: 100,
+                box,
+                frameDataUrl: data.thumbnailUrl,
+                thumbUrl: createFaceThumbDataUrl(img, box, 160)
+            };
+            emoteCandidates.unshift(cand);
+            updateEmoteCandidateBadges();
+            renderEmoteCandidatesGrid();
+            selectEmoteCandidate(cand.id);
+            card?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        } catch (err) {
+            logToConsole(`[Emote Studio Error] ${err.message}`, 'error');
+        }
+    };
+
+    window.selectEmoteCandidate = async function(candId) {
+        const cand = emoteCandidates.find(c => c.id === candId);
+        if (!cand) return;
+        selectedEmoteCandidate = cand;
+        emoteBgMaskCacheKey = '';
+        emoteBgCutoutCanvasCache = null;
+
+        if (!cand._imgObj) {
+            cand._imgObj = await loadImageFromDataUrl(cand.frameDataUrl);
+        }
+
+        const editor = document.getElementById('emote-editor-panel');
+        const exprBadge = document.getElementById('emote-editor-expr-badge');
+        const timeEl = document.getElementById('emote-editor-time');
+        const zoomEl = document.getElementById('emote-zoom-slider');
+        const oxEl = document.getElementById('emote-offset-x');
+        const oyEl = document.getElementById('emote-offset-y');
+
+        if (zoomEl) zoomEl.value = '1.0';
+        if (oxEl) oxEl.value = '0';
+        if (oyEl) oyEl.value = '0';
+        if (exprBadge) {
+            const meta = EMOTE_ARCHETYPES[cand.archetype] || { label: '✨ Reaction' };
+            exprBadge.textContent = `${meta.label} · ${Math.round(cand.displayScore * 100)}%`;
+        }
+        if (timeEl) timeEl.textContent = cand.timeStr;
+        if (editor) editor.classList.remove('hidden');
+
+        renderEmoteCandidatesGrid();
+        await renderSelectedEmotePreview();
+    };
+
+    window.jumpToSelectedEmoteTimestamp = function() {
+        if (!selectedEmoteCandidate) return;
+        seekPlayerTo(selectedEmoteCandidate.timestampSec, false);
+        logToConsole(`[Emote Studio] Jumped VOD player to ${selectedEmoteCandidate.timeStr}`, 'info');
+    };
+
+    function getEffectiveEmoteCropBox(cand) {
+        const zoom = parseFloat(document.getElementById('emote-zoom-slider')?.value || '1.0') || 1.0;
+        const oxPct = (parseFloat(document.getElementById('emote-offset-x')?.value || '0') || 0) / 100;
+        const oyPct = (parseFloat(document.getElementById('emote-offset-y')?.value || '0') || 0) / 100;
+        const b = cand.box;
+        const size = Math.min(Math.min(b.imgW, b.imgH), Math.max(24, b.size / zoom));
+        const cx = b.x + b.size / 2 + oxPct * b.size;
+        const cy = b.y + b.size / 2 + oyPct * b.size;
+        const x = Math.max(0, Math.min(b.imgW - size, cx - size / 2));
+        const y = Math.max(0, Math.min(b.imgH - size, cy - size / 2));
+        return {
+            x, y, size,
+            norm: {
+                x: x / Math.max(1, b.imgW),
+                y: y / Math.max(1, b.imgH),
+                w: size / Math.max(1, b.imgW),
+                h: size / Math.max(1, b.imgH)
+            }
+        };
+    }
+
+    async function buildBaseEmoteCanvas512() {
+        if (!selectedEmoteCandidate || !selectedEmoteCandidate._imgObj) return null;
+        const cand = selectedEmoteCandidate;
+        const crop = getEffectiveEmoteCropBox(cand);
+        const S = 512;
+
+        const cacheKey = `${cand.id}:${crop.x.toFixed(1)}:${crop.y.toFixed(1)}:${crop.size.toFixed(1)}:${emoteBgRemovalEnabled}`;
+        let subjectCanvas;
+
+        if (emoteBgRemovalEnabled && emoteBgMaskCacheKey === cacheKey && emoteBgCutoutCanvasCache) {
+            subjectCanvas = emoteBgCutoutCanvasCache;
+        } else {
+            subjectCanvas = document.createElement('canvas');
+            subjectCanvas.width = S;
+            subjectCanvas.height = S;
+            const sCtx = subjectCanvas.getContext('2d', { willReadFrequently: true });
+            sCtx.imageSmoothingEnabled = true;
+            sCtx.imageSmoothingQuality = 'high';
+            sCtx.drawImage(cand._imgObj, crop.x, crop.y, crop.size, crop.size, 0, 0, S, S);
+
+            if (emoteBgRemovalEnabled) {
+                try {
+                    const seg = await ensureMediaPipeSelfieSegmenter();
+                    const segResult = seg.segment(subjectCanvas);
+                    const masks = segResult?.confidenceMasks;
+                    if (masks && masks.length > 0) {
+                        // Selfie segmenter confidence mask (person channel)
+                        const maskObj = masks.length > 1 ? masks[1] : masks[0];
+                        const maskData = maskObj.getAsFloat32Array();
+                        const mW = maskObj.width;
+                        const mH = maskObj.height;
+                        const imgData = sCtx.getImageData(0, 0, S, S);
+                        const px = imgData.data;
+                        for (let y = 0; y < S; y++) {
+                            const my = Math.min(mH - 1, Math.floor((y / S) * mH));
+                            for (let x = 0; x < S; x++) {
+                                const mx = Math.min(mW - 1, Math.floor((x / S) * mW));
+                                const conf = maskData[my * mW + mx];
+                                // Smooth feathered alpha cut for clean hair/shoulder edges
+                                const alpha = conf <= 0.30 ? 0 : (conf >= 0.72 ? 255 : Math.round(((conf - 0.30) / 0.42) * 255));
+                                px[(y * S + x) * 4 + 3] = alpha;
+                            }
+                        }
+                        sCtx.putImageData(imgData, 0, 0);
+                    }
+                    emoteBgMaskCacheKey = cacheKey;
+                    emoteBgCutoutCanvasCache = subjectCanvas;
+                } catch (segErr) {
+                    logToConsole(`[Emote BG] Selfie segmenter notice: ${segErr.message}`, 'system');
+                }
+            }
+        }
+
+        const out = document.createElement('canvas');
+        out.width = S;
+        out.height = S;
+        const oCtx = out.getContext('2d');
+        const outlineThickness = parseInt(document.getElementById('emote-outline-slider')?.value || '5', 10) || 5;
+
+        if (emoteOutlineColor !== 'none' && outlineThickness > 0) {
+            // Crisp die-cut sticker outline via circular alpha silhouette dilation
+            const sil = document.createElement('canvas');
+            sil.width = S;
+            sil.height = S;
+            const silCtx = sil.getContext('2d');
+            silCtx.drawImage(subjectCanvas, 0, 0);
+            silCtx.globalCompositeOperation = 'source-in';
+            silCtx.fillStyle = emoteOutlineColor;
+            silCtx.fillRect(0, 0, S, S);
+
+            const r = outlineThickness * 2.4;
+            const pad = Math.ceil(r + 2);
+            const inner = S - pad * 2;
+            const steps = 16;
+            for (let i = 0; i < steps; i++) {
+                const ang = (i / steps) * Math.PI * 2;
+                oCtx.drawImage(sil, pad + Math.cos(ang) * r, pad + Math.sin(ang) * r, inner, inner);
+            }
+            oCtx.drawImage(subjectCanvas, pad, pad, inner, inner);
+        } else {
+            oCtx.drawImage(subjectCanvas, 0, 0);
+        }
+        return out;
+    }
+
+    function downsampleEmoteCanvas(srcCanvas, targetSize) {
+        let cur = srcCanvas;
+        while (cur.width / 2 >= targetSize) {
+            const next = document.createElement('canvas');
+            next.width = Math.round(cur.width / 2);
+            next.height = Math.round(cur.height / 2);
+            const ctx = next.getContext('2d');
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(cur, 0, 0, next.width, next.height);
+            cur = next;
+        }
+        if (cur.width === targetSize) return cur;
+        const fin = document.createElement('canvas');
+        fin.width = targetSize;
+        fin.height = targetSize;
+        const fCtx = fin.getContext('2d');
+        fCtx.imageSmoothingEnabled = true;
+        fCtx.imageSmoothingQuality = 'high';
+        fCtx.drawImage(cur, 0, 0, targetSize, targetSize);
+        return fin;
+    }
+
+    let emotePreviewRenderSeq = 0;
+    window.renderSelectedEmotePreview = async function() {
+        const seq = ++emotePreviewRenderSeq;
+        const zoomEl = document.getElementById('emote-zoom-slider');
+        const oxEl = document.getElementById('emote-offset-x');
+        const oyEl = document.getElementById('emote-offset-y');
+        if (document.getElementById('emote-zoom-val')) document.getElementById('emote-zoom-val').textContent = `${Number(zoomEl?.value || 1).toFixed(2)}x`;
+        if (document.getElementById('emote-ox-val')) document.getElementById('emote-ox-val').textContent = `${oxEl?.value || 0}%`;
+        if (document.getElementById('emote-oy-val')) document.getElementById('emote-oy-val').textContent = `${oyEl?.value || 0}%`;
+
+        const base512 = await buildBaseEmoteCanvas512();
+        if (!base512 || seq !== emotePreviewRenderSeq) return;
+
+        const previewCanvas = document.getElementById('emote-preview-canvas');
+        if (previewCanvas) {
+            const pCtx = previewCanvas.getContext('2d');
+            pCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+            const c224 = downsampleEmoteCanvas(base512, 224);
+            pCtx.drawImage(c224, 0, 0);
+        }
+
+        // Update Live 28px Twitch Dark & Light Chat Previews
+        const c28 = downsampleEmoteCanvas(base512, 28);
+        const url28 = c28.toDataURL('image/png');
+        ['emote-chat-dark-img', 'emote-chat-dark-img-2', 'emote-chat-light-img'].forEach(id => {
+            const imgEl = document.getElementById(id);
+            if (imgEl) imgEl.src = url28;
+        });
+
+        // Update live byte-size badges (112px, 56px, 28px)
+        const fmtKb = (dataUrl) => `${((dataUrl.length * 0.75) / 1024).toFixed(1)}KB`;
+        const c112 = downsampleEmoteCanvas(base512, 112);
+        const c56 = downsampleEmoteCanvas(base512, 56);
+        const s112 = document.getElementById('emote-size-112');
+        const s56 = document.getElementById('emote-size-56');
+        const s28 = document.getElementById('emote-size-28');
+        if (s112) s112.textContent = fmtKb(c112.toDataURL('image/png'));
+        if (s56) s56.textContent = fmtKb(c56.toDataURL('image/png'));
+        if (s28) s28.textContent = fmtKb(url28);
+    };
+
+    window.toggleEmoteBgRemoval = async function() {
+        emoteBgRemovalEnabled = !emoteBgRemovalEnabled;
+        const btn = document.getElementById('emote-bg-remove-btn');
+        if (btn) {
+            btn.classList.toggle('bg-active', emoteBgRemovalEnabled);
+            btn.innerHTML = emoteBgRemovalEnabled
+                ? '<i class="fa-solid fa-check"></i> <span>Background Removed (AI)</span>'
+                : '<i class="fa-solid fa-wand-magic-sparkles"></i> <span>Remove Background (AI)</span>';
+        }
+        await renderSelectedEmotePreview();
+    };
+
+    window.setEmoteOutlineColor = function(color) {
+        emoteOutlineColor = color || 'none';
+        document.querySelectorAll('.emote-outline-picker .outline-swatch').forEach(sw => {
+            sw.classList.toggle('active', sw.dataset.outline === emoteOutlineColor);
+        });
+        renderSelectedEmotePreview();
+    };
+
+    window.exportSingleEmotePng = async function(size = 112) {
+        const base512 = await buildBaseEmoteCanvas512();
+        if (!base512 || !selectedEmoteCandidate) return;
+        const resized = downsampleEmoteCanvas(base512, size);
+        const dataUrl = resized.toDataURL('image/png');
+        const blob = dataUrlToBlob(dataUrl);
+        if (!blob) return;
+        const arch = EMOTE_ARCHETYPES[selectedEmoteCandidate.archetype]?.short || 'emote';
+        const tsTag = selectedEmoteCandidate.timeStr.replace(/:/g, '-');
+        const fname = `twitch_${arch}_${tsTag}_${size}x${size}.png`;
+        const objUrl = URL.createObjectURL(blob);
+        triggerFileDownload(objUrl, fname, { revokeMs: 60000, showReadyBar: true });
+        logToConsole(`[Emote Export] Saved ${fname} (${(blob.size / 1024).toFixed(1)} KB)`, 'success');
+    };
+
+    window.exportTwitchEmotePack = async function() {
+        const base512 = await buildBaseEmoteCanvas512();
+        if (!base512 || !selectedEmoteCandidate) return;
+        const arch = EMOTE_ARCHETYPES[selectedEmoteCandidate.archetype]?.short || 'emote';
+        const tsTag = selectedEmoteCandidate.timeStr.replace(/:/g, '-');
+        for (const sz of [112, 56, 28]) {
+            const resized = downsampleEmoteCanvas(base512, sz);
+            const blob = dataUrlToBlob(resized.toDataURL('image/png'));
+            if (blob) {
+                const fname = `twitch_${arch}_${tsTag}_${sz}x${sz}.png`;
+                const objUrl = URL.createObjectURL(blob);
+                triggerFileDownload(objUrl, fname, { revokeMs: 60000, showReadyBar: sz === 112 });
+                await new Promise(r => setTimeout(r, 220));
+            }
+        }
+        logToConsole(`[Emote Pack] Exported Twitch 112x112, 56x56, and 28x28 transparent PNGs!`, 'success');
+    };
+
+    window.exportAnimatedEmote = async function(format = 'gif') {
+        if (!selectedEmoteCandidate) return;
+        const url = emoteSourceUrl || document.getElementById('emote-url')?.value.trim() || getPreferredActiveUrl();
+        if (!url) return;
+        const btnId = format === 'webp' ? 'btn-export-anim-webp' : 'btn-export-anim-gif';
+        const btn = document.getElementById(btnId);
+        const origHtml = btn ? btn.innerHTML : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Rendering ${format.toUpperCase()}...`;
+        }
+        try {
+            const cropInfo = getEffectiveEmoteCropBox(selectedEmoteCandidate);
+            const size = format === 'webp' ? 256 : 112;
+            const res = await fetch('/api/export-animated-emote', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    url,
+                    timestampSec: selectedEmoteCandidate.timestampSec,
+                    durationSec: 1.5,
+                    format,
+                    camRegion: emoteSourceCamRegion || 'full',
+                    crop: cropInfo.norm,
+                    size
+                })
+            });
+            const data = await res.json();
+            if (!data || !data.success || !data.dataUrl) {
+                throw new Error(data?.error || 'Animated emote export failed');
+            }
+            const blob = dataUrlToBlob(data.dataUrl);
+            const objUrl = URL.createObjectURL(blob);
+            triggerFileDownload(objUrl, data.filename || `animated_emote.${format}`, { revokeMs: 60000, showReadyBar: true });
+            logToConsole(`[Animated Emote] Exported ${data.filename} (${((data.byteLength || blob.size) / 1024).toFixed(1)} KB)!`, 'success');
+        } catch (err) {
+            logToConsole(`[Animated Emote Error] ${err.message}`, 'error');
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = origHtml;
+            }
+        }
+    };
 
     // Wire Interactive Timeline Pointer Drag, Hover Preview, Wheel Zoom & Minimap Pan
     (function initClipTimelineInteractions() {
@@ -4358,6 +5421,12 @@ document.addEventListener('DOMContentLoaded', () => {
             isTaskRunning = true;
             actionBtn.disabled = true;
             actionBtn.style.opacity = '0.7';
+
+            if (activeTabId === 'tab-emote-fetcher') {
+                await startVodEmoteScan();
+                resetExecutionState();
+                return;
+            }
 
             if (activeTabId === 'tab-yt-thumbnail') {
                 const url = document.getElementById('thumb-url')?.value.trim();

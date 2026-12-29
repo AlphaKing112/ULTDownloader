@@ -1225,6 +1225,285 @@ async function fetchTwitchChannelVideos(username, type, range = 'all', page = 1)
 // --- Direct Clip Video Stream Preview Cache ---
 const clipPreviewCache = new Map(); // slug -> { expires, url }
 const CLIP_PREVIEW_CACHE_MS = 30 * 60 * 1000;
+const twitchHeatmapCache = new Map(); // vodId -> { expires, data }
+const emoteStreamCache = new Map(); // url -> { expires, streamUrl }
+
+function formatSecHHMMSS(sec) {
+    const total = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return [h, m, s].map(v => String(v).padStart(2, '0')).join(':');
+}
+
+function getCamRegionCropFilter(camRegion = 'full') {
+    switch (String(camRegion || 'full').toLowerCase()) {
+        case 'top-left': return 'crop=iw*0.42:ih*0.42:0:0';
+        case 'top-right': return 'crop=iw*0.42:ih*0.42:iw*0.58:0';
+        case 'bottom-left': return 'crop=iw*0.42:ih*0.42:0:ih*0.58';
+        case 'bottom-right': return 'crop=iw*0.42:ih*0.42:iw*0.58:ih*0.58';
+        default: return '';
+    }
+}
+
+async function resolveFastPreviewStreamUrl(rawUrl) {
+    const cleanUrl = String(rawUrl || '').trim();
+    if (!cleanUrl || !isSafePublicHttpUrl(cleanUrl)) {
+        throw new Error('Valid public http(s) URL required');
+    }
+    const cachedEmoteStream = emoteStreamCache.get(cleanUrl);
+    if (cachedEmoteStream && cachedEmoteStream.expires > Date.now() && cachedEmoteStream.streamUrl) {
+        return cachedEmoteStream.streamUrl;
+    }
+
+    // 1. Kick VOD / Clip
+    if (urlHostMatches(cleanUrl, ['kick.com'])) {
+        const vodMatch = cleanUrl.match(/kick\.com\/[^\/]+\/videos?\/([A-Za-z0-9_-]+)|kick\.com\/videos?\/([A-Za-z0-9_-]+)/i);
+        const vodId = vodMatch ? (vodMatch[1] || vodMatch[2]) : '';
+        if (vodId) {
+            const cached = clipPreviewCache.get(`kick:${vodId}`);
+            if (cached && cached.expires > Date.now() && cached.payload?.previewUrl) {
+                return cached.payload.previewUrl;
+            }
+            const meta = await fetchKickPageMeta(cleanUrl);
+            if (meta && meta.previewUrl && isSafePublicHttpUrl(meta.previewUrl)) {
+                setBoundedCache(clipPreviewCache, `kick:${vodId}`, {
+                    payload: { success: true, platform: 'kick', vodId, previewUrl: meta.previewUrl, title: meta.title || '', thumbnail: meta.thumbnail || '' },
+                    expires: Date.now() + 10 * 60 * 1000
+                }, 80);
+                setBoundedCache(emoteStreamCache, cleanUrl, { streamUrl: meta.previewUrl, expires: Date.now() + 5 * 60 * 1000 }, 30);
+                return meta.previewUrl;
+            }
+        }
+        const clipMatch = cleanUrl.match(/(?:kick\.com\/[^\/]+\/clips\/|kick\.com\/clips\/|[?&]clip=)([A-Za-z0-9_-]+)/i);
+        if (clipMatch && clipMatch[1]) {
+            const clipData = await fetchKickJson(`https://kick.com/api/v2/clips/${encodeURIComponent(clipMatch[1])}`);
+            const clipObj = clipData?.clip || clipData;
+            const streamUrl = clipObj?.clip_url || clipObj?.video_url || '';
+            if (streamUrl && isSafePublicHttpUrl(streamUrl)) {
+                setBoundedCache(emoteStreamCache, cleanUrl, { streamUrl, expires: Date.now() + 5 * 60 * 1000 }, 30);
+                return streamUrl;
+            }
+        }
+    }
+
+    // 2. Twitch Clip
+    if (urlHostMatches(cleanUrl, ['twitch.tv'])) {
+        const clipMatch = cleanUrl.match(/(?:clips\.twitch\.tv\/|twitch\.tv\/[^\/]+\/clip\/)([A-Za-z0-9_-]+)/i);
+        if (clipMatch && clipMatch[1]) {
+            const clipUrl = await fetchTwitchClipPreviewUrl(clipMatch[1], 'best');
+            if (clipUrl && isSafePublicHttpUrl(clipUrl)) {
+                setBoundedCache(emoteStreamCache, cleanUrl, { streamUrl: clipUrl, expires: Date.now() + 5 * 60 * 1000 }, 30);
+                return clipUrl;
+            }
+        }
+    }
+
+    // 3. YouTube (reuse ytStreamCache if present)
+    if (urlHostMatches(cleanUrl, ['youtube.com', 'youtu.be'])) {
+        const ytId = extractYouTubeVideoId(cleanUrl);
+        if (ytId) {
+            const cachedYt = ytStreamCache.get(ytId);
+            if (cachedYt && cachedYt.expires > Date.now() && cachedYt.url) {
+                return cachedYt.url;
+            }
+        }
+    }
+
+    // 4. Generic / Twitch VOD / YouTube fallback via yt-dlp -g (720p fast stream)
+    const ytdlpBin = fs.existsSync('/usr/local/bin/yt-dlp') ? '/usr/local/bin/yt-dlp' : 'yt-dlp';
+    const isYT = urlHostMatches(cleanUrl, ['youtube.com', 'youtu.be']);
+    const fmtSelector = isYT ? '22/best[height<=720][acodec!=none]/18/best' : 'best[height<=720]/best';
+    const args = [
+        ...getBaseYtdlpArgs(cleanUrl),
+        '-g', '-f', fmtSelector, '--no-playlist', '--no-warnings', '--', cleanUrl
+    ];
+    let stdout = '';
+    try {
+        ({ stdout } = await execFileAsync(ytdlpBin, args, { maxBuffer: 5 * 1024 * 1024, timeout: 30000, windowsHide: true }));
+    } catch (ytErr) {
+        const errTxt = (ytErr.stderr ? ytErr.stderr.toString() : ytErr.message) || '';
+        if (isYT && /Sign in|not a bot|cookies/i.test(errTxt)) {
+            throw new Error('YouTube requires cookies on this IP — click Cookies (top right) to upload cookies, or use a Twitch/Kick VOD.');
+        }
+        throw new Error(errTxt.split(/[\r\n]+/).filter(Boolean).slice(-1)[0] || 'Could not resolve playable media stream URL');
+    }
+    const firstUrl = (stdout || '').trim().split(/[\r\n]+/).map(s => s.trim()).find(s => /^https?:\/\//i.test(s));
+    if (!firstUrl || !isSafePublicHttpUrl(firstUrl)) {
+        throw new Error('Could not resolve playable media stream URL');
+    }
+    setBoundedCache(emoteStreamCache, cleanUrl, { streamUrl: firstUrl, expires: Date.now() + 5 * 60 * 1000 }, 30);
+    if (isYT) {
+        const ytId = extractYouTubeVideoId(cleanUrl);
+        if (ytId) setBoundedCache(ytStreamCache, ytId, { url: firstUrl, expires: Date.now() + 5 * 60 * 1000 }, 40);
+    }
+    return firstUrl;
+}
+
+// --- Twitch VOD Chat-Spike Heatmap (Batched GQL Comment Velocity Sampler) ---
+async function fetchTwitchChatHeatmap(vodId) {
+    const cleanId = String(vodId || '').trim();
+    if (!/^\d{6,16}$/.test(cleanId)) throw new Error('Invalid Twitch VOD ID');
+
+    const cached = twitchHeatmapCache.get(cleanId);
+    if (cached && cached.expires > Date.now()) {
+        return cached.data;
+    }
+
+    const gqlPost = (bodyObj) => new Promise((resolve, reject) => {
+        const payload = JSON.stringify(bodyObj);
+        const req = https.request('https://gql.twitch.tv/gql', {
+            method: 'POST',
+            headers: {
+                'Client-Id': 'kimne78kx3ncx6brgo4mv6wki5h1ko',
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(payload)
+            },
+            timeout: 10000
+        }, res => {
+            let b = '';
+            res.on('data', c => b += c);
+            res.on('end', () => {
+                if (res.statusCode !== 200) return reject(new Error(`Twitch GQL HTTP ${res.statusCode}`));
+                try { resolve(JSON.parse(b)); } catch (e) { reject(new Error('Invalid Twitch GQL JSON')); }
+            });
+        });
+        req.on('error', reject);
+        req.on('timeout', () => { req.destroy(); reject(new Error('Twitch GQL timeout')); });
+        req.write(payload);
+        req.end();
+    });
+
+    const metaRes = await gqlPost({
+        query: `query { video(id: "${cleanId}") { id title lengthSeconds } }`
+    });
+    const video = metaRes?.data?.video;
+    const duration = Number(video?.lengthSeconds || 0);
+    if (!video || duration <= 0) {
+        throw new Error('Twitch VOD not found or has no duration');
+    }
+
+    const numBuckets = Math.max(12, Math.min(48, Math.floor(duration / Math.max(30, duration / 48))));
+    const stepSec = duration / numBuckets;
+    const offsets = [];
+    for (let i = 0; i < numBuckets; i++) {
+        offsets.push(Math.floor(i * stepSec + stepSec * 0.25));
+    }
+
+    const PERSISTED_HASH = 'b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a';
+    const chunkSize = 24;
+    const responses = [];
+    for (let i = 0; i < offsets.length; i += chunkSize) {
+        const chunkOffsets = offsets.slice(i, i + chunkSize);
+        const batch = chunkOffsets.map(off => ({
+            operationName: 'VideoCommentsByOffsetOrCursor',
+            variables: { videoID: cleanId, contentOffsetSeconds: off },
+            extensions: { persistedQuery: { version: 1, sha256Hash: PERSISTED_HASH } }
+        }));
+        const chunkRes = await gqlPost(batch);
+        if (Array.isArray(chunkRes)) {
+            responses.push(...chunkRes);
+        }
+    }
+
+    const STOP_WORDS = new Set([
+        'THE', 'AND', 'YOU', 'THAT', 'THIS', 'FOR', 'WITH', 'ARE', 'WAS', 'NOT', 'BUT', 'HAVE', 'JUST', 'WHAT', 'LIKE', 'ALL', 'OUT', 'FROM', 'YOUR', 'THEY', 'ITS', 'ONE', 'CAN', 'HOW', 'WHO', 'GET', 'GOT', 'TOO', 'NOW', 'HAS', 'HIM', 'HER', 'HIS',
+        'TO', 'OF', 'IN', 'IS', 'ON', 'AT', 'BE', 'DO', 'IT', 'IF', 'OR', 'AS', 'BY', 'HE', 'ME', 'MY', 'WE', 'UP', 'SO', 'AN', 'AM', 'GO'
+    ]);
+    const rawBuckets = [];
+
+    for (let i = 0; i < offsets.length; i++) {
+        const off = offsets[i];
+        const edges = responses[i]?.data?.video?.comments?.edges || [];
+        let ratePerMin = 0;
+        let topToken = '';
+        let sampleMsg = '';
+
+        if (edges.length >= 2) {
+            const firstOff = Number(edges[0]?.node?.contentOffsetSeconds ?? off);
+            const lastOff = Number(edges[edges.length - 1]?.node?.contentOffsetSeconds ?? firstOff);
+            const spanSec = Math.max(2, lastOff - firstOff);
+            // Only count if comments actually start near this offset (not jumping 30 mins ahead on an empty chat)
+            if (Math.abs(firstOff - off) <= Math.max(120, stepSec * 1.5)) {
+                ratePerMin = parseFloat(((edges.length / spanSec) * 60).toFixed(1));
+            }
+            const tokenCounts = new Map();
+            for (const edge of edges) {
+                const frags = edge?.node?.message?.fragments || [];
+                const fullTxt = frags.map(f => f.text || '').join('').trim();
+                if (!sampleMsg && fullTxt.length >= 2 && fullTxt.length <= 70) sampleMsg = fullTxt;
+                for (const f of frags) {
+                    if (f.emote && f.text) {
+                        const t = f.text.trim();
+                        if (t) tokenCounts.set(t, (tokenCounts.get(t) || 0) + 3);
+                    } else if (f.text) {
+                        const words = f.text.trim().split(/\s+/);
+                        for (const w of words) {
+                            const clean = w.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9!?]+$/g, '');
+                            if (clean.length >= 2 && clean.length <= 18 && !STOP_WORDS.has(clean.toUpperCase())) {
+                                const key = clean.length <= 5 ? clean.toUpperCase() : clean;
+                                tokenCounts.set(key, (tokenCounts.get(key) || 0) + 1);
+                            }
+                        }
+                    }
+                }
+            }
+            let bestScore = 0;
+            for (const [tok, sc] of tokenCounts.entries()) {
+                if (sc > bestScore && sc >= 3) {
+                    bestScore = sc;
+                    topToken = tok;
+                }
+            }
+        }
+        rawBuckets.push({ offsetSec: off, timeStr: formatSecHHMMSS(off), ratePerMin, topToken, sampleMsg });
+    }
+
+    const rates = rawBuckets.map(b => b.ratePerMin).filter(r => r > 0);
+    const sortedRates = [...rates].sort((a, b) => a - b);
+    const maxRate = sortedRates.length ? sortedRates[sortedRates.length - 1] : 0;
+    const p95Rate = sortedRates.length ? sortedRates[Math.min(sortedRates.length - 1, Math.floor(sortedRates.length * 0.95))] : 1;
+    const normDenom = Math.max(1, p95Rate || maxRate);
+    const avgRate = rates.length ? parseFloat((rates.reduce((a, b) => a + b, 0) / rates.length).toFixed(1)) : 0;
+
+    const buckets = rawBuckets.map(b => ({
+        ...b,
+        normalized: parseFloat(Math.min(1, b.ratePerMin / normDenom).toFixed(3))
+    }));
+
+    // Find top standout hype peaks separated by at least 4% of VOD duration (min 60s)
+    const minPeakGap = Math.max(60, Math.floor(duration * 0.045));
+    const candidates = [...buckets]
+        .filter(b => b.ratePerMin > Math.max(avgRate * 1.15, 5))
+        .sort((a, b) => b.ratePerMin - a.ratePerMin);
+    const peaks = [];
+    for (const c of candidates) {
+        if (peaks.every(p => Math.abs(p.offsetSec - c.offsetSec) >= minPeakGap)) {
+            peaks.push({
+                offsetSec: c.offsetSec,
+                timeStr: c.timeStr,
+                ratePerMin: c.ratePerMin,
+                normalized: c.normalized,
+                topToken: c.topToken || 'Hype'
+            });
+        }
+        if (peaks.length >= 6) break;
+    }
+    peaks.sort((a, b) => a.offsetSec - b.offsetSec);
+
+    const payload = {
+        success: true,
+        vodId: cleanId,
+        title: video.title || '',
+        duration,
+        maxRate,
+        avgRate,
+        buckets,
+        peaks
+    };
+    setBoundedCache(twitchHeatmapCache, cleanId, { data: payload, expires: Date.now() + 15 * 60 * 1000 }, 25);
+    return payload;
+}
 
 async function fetchTwitchClipPreviewUrl(slug, quality = 'preview') {
     const cleanSlug = String(slug || '').trim().replace(/^.*\/clip\//, '').replace(/\?.*$/, '');
@@ -2294,7 +2573,9 @@ const server = http.createServer((req, res) => {
             rule = { key: 'api_exec', max: isTrusted ? 60 : 10, windowMs: 60000 };
         } else if (pathname === '/api/fetch-transcript') {
             rule = { key: 'api_transcript', max: isTrusted ? 30 : 6, windowMs: 60000 };
-        } else if (pathname === '/api/clip-preview' || pathname === '/api/channel-videos') {
+        } else if (pathname === '/api/emote-sample-frames' || pathname === '/api/export-animated-emote') {
+            rule = { key: 'api_emote', max: isTrusted ? 30 : 8, windowMs: 60000 };
+        } else if (pathname === '/api/clip-preview' || pathname === '/api/channel-videos' || pathname === '/api/twitch-chat-heatmap') {
             rule = { key: 'api_browse', max: isTrusted ? 240 : 60, windowMs: 60000 };
         } else if (pathname === '/api/upload-cookies') {
             rule = { key: 'api_cookies', max: 10, windowMs: 60000 };
@@ -2354,6 +2635,374 @@ const server = http.createServer((req, res) => {
                 groqConfigured: Boolean(process.env.GROQ_API_KEY),
                 gpuEncoder: { available: false, codec: 'libx264', label: 'CPU (libx264)', shortLabel: 'CPU x264' }
             }));
+        });
+        return;
+    }
+
+    // API Twitch VOD Chat-Spike Heatmap (Zero-Auth Batched GQL)
+    if (pathname === '/api/twitch-chat-heatmap' && req.method === 'GET') {
+        const vodId = (parsedUrl.searchParams.get('vodId') || '').trim();
+        if (!/^\d{6,16}$/.test(vodId)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: false, error: 'Valid numeric Twitch vodId is required' }));
+        }
+        fetchTwitchChatHeatmap(vodId).then(data => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(data));
+        }).catch(err => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: false, error: err.message || 'Could not load Twitch chat heatmap' }));
+        });
+        return;
+    }
+
+    // API VOD Emote Fetcher — Smart FFmpeg Frame Sampler (Streams JPEGs over NDJSON for Browser MediaPipe WebGL)
+    if (pathname === '/api/emote-sample-frames' && req.method === 'POST') {
+        if (activeExecJobs >= MAX_CONCURRENT_EXEC_JOBS) {
+            res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '5' });
+            return res.end(JSON.stringify({ success: false, error: 'Server busy processing other media tasks. Try again shortly.' }));
+        }
+        readJsonBody(req).then(async ({ url, start, end, maxFrames = 48, camRegion = 'full', priorityTimestamps = [] }) => {
+            if (!url || !isSafePublicHttpUrl(String(url))) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, error: 'Valid public http(s) video URL required' }));
+            }
+            const isCloud = Boolean(process.env.RENDER || process.env.RAILWAY_ENVIRONMENT || process.env.FLY_APP_NAME);
+            const safeMax = Math.max(12, Math.min(isCloud ? 60 : 100, parseInt(maxFrames, 10) || 48));
+            const startSec = Math.max(0, Math.floor(parseTimestampToSeconds(start || '00:00:00')));
+            const rawEndSec = Math.floor(parseTimestampToSeconds(end || '00:01:00'));
+            const endSec = rawEndSec > startSec ? rawEndSec : (startSec + 60);
+            const spanSec = Math.max(2, endSec - startSec);
+            const cropFilter = getCamRegionCropFilter(camRegion);
+
+            activeExecJobs += 1;
+            let slotReleased = false;
+            const releaseSlot = () => {
+                if (!slotReleased) {
+                    slotReleased = true;
+                    activeExecJobs = Math.max(0, activeExecJobs - 1);
+                }
+            };
+
+            res.writeHead(200, {
+                'Content-Type': 'application/x-ndjson; charset=utf-8',
+                'Cache-Control': 'no-cache, no-transform',
+                'Connection': 'keep-alive',
+                'X-Accel-Buffering': 'no'
+            });
+
+            let aborted = false;
+            const activeChildren = new Set();
+            const killAllChildren = () => {
+                for (const ch of activeChildren) {
+                    if (ch && !ch.killed) {
+                        if (process.platform === 'win32' && Number.isInteger(ch.pid) && ch.pid > 0) {
+                            try { execFile('taskkill', ['/pid', String(ch.pid), '/t', '/f'], { windowsHide: true }, () => {}); } catch (e) {}
+                        }
+                        try { ch.kill('SIGTERM'); } catch (e) {}
+                    }
+                }
+                activeChildren.clear();
+            };
+
+            res.on('close', () => {
+                if (!res.writableFinished) {
+                    aborted = true;
+                    killAllChildren();
+                    releaseSlot();
+                }
+            });
+
+            const sendEvent = (obj) => {
+                if (!aborted && !res.writableEnded) {
+                    res.write(JSON.stringify(obj) + '\n');
+                }
+            };
+
+            try {
+                sendEvent({ type: 'status', message: 'Resolving direct VOD video stream...', percent: 4 });
+                const streamUrl = await resolveFastPreviewStreamUrl(url);
+                if (aborted) return;
+
+                const vfParts = [];
+                if (cropFilter) vfParts.push(cropFilter);
+                vfParts.push("scale='min(640,iw)':-2");
+
+                const hasPriority = Array.isArray(priorityTimestamps) && priorityTimestamps.length >= 3;
+                const useSinglePass = spanSec <= 300 && !hasPriority;
+
+                if (useSinglePass) {
+                    const targetFps = Math.min(2.0, Math.max(0.15, safeMax / spanSec));
+                    const expectedTotal = Math.max(1, Math.min(safeMax, Math.ceil(spanSec * targetFps)));
+                    const singleVf = [...(cropFilter ? [cropFilter] : []), `fps=${targetFps.toFixed(4)}`, "scale='min(640,iw)':-2"].join(',');
+                    sendEvent({
+                        type: 'status',
+                        message: `Sampling ~${expectedTotal} frames (${formatSecHHMMSS(startSec)} → ${formatSecHHMMSS(endSec)}) for facial expression analysis...`,
+                        percent: 10,
+                        total: expectedTotal
+                    });
+
+                    await new Promise((resolve, reject) => {
+                        const ffArgs = [
+                            '-y', '-loglevel', 'error',
+                            '-user_agent', CHROME_UA,
+                            '-ss', formatSecHHMMSS(startSec),
+                            '-t', String(spanSec),
+                            '-i', streamUrl,
+                            '-vf', singleVf,
+                            '-frames:v', String(safeMax),
+                            '-q:v', '4',
+                            '-f', 'image2pipe',
+                            '-vcodec', 'mjpeg',
+                            'pipe:1'
+                        ];
+                        const ff = spawn('ffmpeg', ffArgs, { shell: false, windowsHide: true });
+                        activeChildren.add(ff);
+                        const timer = setTimeout(() => { killAllChildren(); reject(new Error('Frame sampling timed out')); }, 120000);
+
+                        let carry = Buffer.alloc(0);
+                        let emitted = 0;
+
+                        ff.stdout.on('data', chunk => {
+                            if (aborted) return;
+                            carry = Buffer.concat([carry, chunk]);
+                            // Parse complete JPEG frames delimited by SOI (FFD8) .. EOI (FFD9)
+                            while (carry.length > 4) {
+                                const soi = carry.indexOf(Buffer.from([0xFF, 0xD8]));
+                                if (soi === -1) { carry = Buffer.alloc(0); break; }
+                                if (soi > 0) carry = carry.subarray(soi);
+                                const eoi = carry.indexOf(Buffer.from([0xFF, 0xD9]), 2);
+                                if (eoi === -1) break;
+                                const frameBuf = carry.subarray(0, eoi + 2);
+                                carry = carry.subarray(eoi + 2);
+                                if (frameBuf.length > 800 && emitted < safeMax) {
+                                    const tsSec = Math.min(endSec, startSec + emitted / targetFps);
+                                    emitted += 1;
+                                    sendEvent({
+                                        type: 'frame',
+                                        index: emitted,
+                                        total: expectedTotal,
+                                        timestampSec: parseFloat(tsSec.toFixed(2)),
+                                        timeStr: formatSecHHMMSS(tsSec),
+                                        dataUrl: `data:image/jpeg;base64,${frameBuf.toString('base64')}`
+                                    });
+                                }
+                            }
+                        });
+
+                        let errText = '';
+                        ff.stderr.on('data', d => { errText += d.toString().slice(0, 400); });
+                        ff.on('close', code => {
+                            clearTimeout(timer);
+                            activeChildren.delete(ff);
+                            if (emitted === 0 && code !== 0 && !aborted) {
+                                return reject(new Error(errText.trim() || `FFmpeg frame sampler exited with code ${code}`));
+                            }
+                            resolve(emitted);
+                        });
+                        ff.on('error', err => {
+                            clearTimeout(timer);
+                            activeChildren.delete(ff);
+                            reject(err);
+                        });
+                    });
+                } else {
+                    // Sparse / Multi-hour VOD or Chat-Peak Guided Fast-Seek Sampling
+                    const sampleCount = Math.min(safeMax, isCloud ? 36 : 48);
+                    const targetSet = new Set();
+                    if (hasPriority) {
+                        for (const p of priorityTimestamps) {
+                            const ps = Math.floor(Number(p));
+                            if (Number.isFinite(ps) && ps >= startSec && ps <= endSec) {
+                                // Grab a tight mini-burst around each chat-hype peak (-2s, 0s, +2s, +5s)
+                                for (const delta of [-2, 0, 2, 5]) {
+                                    const t = Math.max(startSec, Math.min(endSec, ps + delta));
+                                    if (targetSet.size < sampleCount) targetSet.add(t);
+                                }
+                            }
+                        }
+                    }
+                    const step = spanSec / Math.max(1, sampleCount);
+                    for (let i = 0; i < sampleCount && targetSet.size < sampleCount; i++) {
+                        targetSet.add(Math.floor(startSec + i * step));
+                    }
+                    const timestamps = [...targetSet].sort((a, b) => a - b);
+                    sendEvent({
+                        type: 'status',
+                        message: `Fast-seeking ${timestamps.length} VOD moments (${formatSecHHMMSS(startSec)} → ${formatSecHHMMSS(endSec)})...`,
+                        percent: 10,
+                        total: timestamps.length
+                    });
+
+                    const concurrency = isCloud ? 2 : 4;
+                    let nextIdx = 0;
+                    let completed = 0;
+                    const vfStr = vfParts.join(',');
+
+                    const runWorker = async () => {
+                        while (!aborted) {
+                            const cur = nextIdx++;
+                            if (cur >= timestamps.length) break;
+                            const ts = timestamps[cur];
+                            try {
+                                const frameBuf = await new Promise((resolve, reject) => {
+                                    const ffArgs = [
+                                        '-y', '-loglevel', 'error',
+                                        '-user_agent', CHROME_UA,
+                                        '-ss', formatSecHHMMSS(ts),
+                                        '-i', streamUrl,
+                                        '-vf', vfStr,
+                                        '-vframes', '1',
+                                        '-q:v', '4',
+                                        '-f', 'image2',
+                                        '-vcodec', 'mjpeg',
+                                        'pipe:1'
+                                    ];
+                                    const ff = spawn('ffmpeg', ffArgs, { shell: false, windowsHide: true });
+                                    activeChildren.add(ff);
+                                    const chunks = [];
+                                    const timer = setTimeout(() => { try { ff.kill('SIGTERM'); } catch (e) {} reject(new Error('timeout')); }, 15000);
+                                    ff.stdout.on('data', c => chunks.push(c));
+                                    ff.on('close', () => {
+                                        clearTimeout(timer);
+                                        activeChildren.delete(ff);
+                                        resolve(Buffer.concat(chunks));
+                                    });
+                                    ff.on('error', err => {
+                                        clearTimeout(timer);
+                                        activeChildren.delete(ff);
+                                        reject(err);
+                                    });
+                                });
+                                completed += 1;
+                                if (!aborted && frameBuf && frameBuf.length > 800) {
+                                    sendEvent({
+                                        type: 'frame',
+                                        index: completed,
+                                        total: timestamps.length,
+                                        timestampSec: ts,
+                                        timeStr: formatSecHHMMSS(ts),
+                                        dataUrl: `data:image/jpeg;base64,${frameBuf.toString('base64')}`
+                                    });
+                                }
+                            } catch (e) {
+                                completed += 1;
+                            }
+                        }
+                    };
+                    await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+                }
+
+                sendEvent({ type: 'done', success: true });
+            } catch (err) {
+                sendEvent({ type: 'error', error: err.message || 'Frame sampling failed' });
+            } finally {
+                killAllChildren();
+                releaseSlot();
+                if (!res.writableEnded) res.end();
+            }
+        }).catch(err => {
+            if (!res.headersSent) {
+                res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ success: false, error: err.message || 'Invalid payload' }));
+            }
+        });
+        return;
+    }
+
+    // API Animated Twitch / 7TV Emote Exporter (1.5s Square GIF or Animated WebP around Peak Expression)
+    if (pathname === '/api/export-animated-emote' && req.method === 'POST') {
+        if (activeExecJobs >= MAX_CONCURRENT_EXEC_JOBS) {
+            res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '5' });
+            return res.end(JSON.stringify({ success: false, error: 'Server busy. Try again in a moment.' }));
+        }
+        readJsonBody(req).then(async ({ url, timestampSec = 0, durationSec = 1.5, format = 'gif', camRegion = 'full', crop = null, size = 112 }) => {
+            if (!url || !isSafePublicHttpUrl(String(url))) {
+                res.writeHead(400, { 'Content-Type': 'application/json' });
+                return res.end(JSON.stringify({ success: false, error: 'Valid public http(s) URL required' }));
+            }
+            const outFmt = String(format).toLowerCase() === 'webp' ? 'webp' : 'gif';
+            const dur = Math.max(0.6, Math.min(3.0, Number(durationSec) || 1.5));
+            const centerSec = Math.max(0, Number(timestampSec) || 0);
+            const startSec = Math.max(0, centerSec - dur / 2);
+            const targetSize = Math.max(56, Math.min(256, parseInt(size, 10) || (outFmt === 'webp' ? 256 : 112)));
+
+            activeExecJobs += 1;
+            try {
+                const streamUrl = await resolveFastPreviewStreamUrl(url);
+                const filters = [];
+                const camCrop = getCamRegionCropFilter(camRegion);
+                if (camCrop) filters.push(camCrop);
+
+                if (crop && Number.isFinite(crop.w) && Number.isFinite(crop.h) && crop.w > 0.05 && crop.h > 0.05) {
+                    const cx = Math.max(0, Math.min(0.95, Number(crop.x) || 0)).toFixed(4);
+                    const cy = Math.max(0, Math.min(0.95, Number(crop.y) || 0)).toFixed(4);
+                    const cw = Math.max(0.05, Math.min(1 - Number(cx), Number(crop.w))).toFixed(4);
+                    const ch = Math.max(0.05, Math.min(1 - Number(cy), Number(crop.h))).toFixed(4);
+                    filters.push(`crop=iw*${cw}:ih*${ch}:iw*${cx}:ih*${cy}`);
+                } else {
+                    filters.push("crop='min(iw,ih)':'min(iw,ih)'");
+                }
+
+                let ffArgs;
+                if (outFmt === 'webp') {
+                    filters.push(`fps=16,scale=${targetSize}:${targetSize}:flags=lanczos`);
+                    ffArgs = [
+                        '-y', '-loglevel', 'error',
+                        '-user_agent', CHROME_UA,
+                        '-ss', startSec.toFixed(2),
+                        '-t', dur.toFixed(2),
+                        '-i', streamUrl,
+                        '-vf', filters.join(','),
+                        '-c:v', 'libwebp', '-lossless', '0', '-q:v', '72', '-loop', '0', '-an',
+                        '-f', 'webp', 'pipe:1'
+                    ];
+                } else {
+                    const baseChain = `${filters.join(',')},fps=14,scale=${targetSize}:${targetSize}:flags=lanczos`;
+                    const gifComplex = `${baseChain},split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3`;
+                    ffArgs = [
+                        '-y', '-loglevel', 'error',
+                        '-user_agent', CHROME_UA,
+                        '-ss', startSec.toFixed(2),
+                        '-t', dur.toFixed(2),
+                        '-i', streamUrl,
+                        '-vf', gifComplex,
+                        '-loop', '0', '-an',
+                        '-f', 'gif', 'pipe:1'
+                    ];
+                }
+
+                const { stdout: animBuf } = await execFileAsync('ffmpeg', ffArgs, {
+                    encoding: 'buffer',
+                    maxBuffer: 15 * 1024 * 1024,
+                    timeout: 45000,
+                    windowsHide: true
+                });
+
+                if (!animBuf || animBuf.length < 500) {
+                    throw new Error('FFmpeg produced an empty animated emote');
+                }
+                const mime = outFmt === 'webp' ? 'image/webp' : 'image/gif';
+                const tsTag = formatSecHHMMSS(centerSec).replace(/:/g, '-');
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    success: true,
+                    format: outFmt,
+                    byteLength: animBuf.length,
+                    filename: `twitch_emote_${tsTag}_${targetSize}px.${outFmt}`,
+                    dataUrl: `data:${mime};base64,${animBuf.toString('base64')}`
+                }));
+            } catch (err) {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ success: false, error: err.message || 'Animated emote export failed' }));
+            } finally {
+                activeExecJobs = Math.max(0, activeExecJobs - 1);
+            }
+        }).catch(err => {
+            if (!res.headersSent) {
+                res.writeHead(err.statusCode || 400, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ success: false, error: err.message || 'Invalid payload' }));
+            }
         });
         return;
     }

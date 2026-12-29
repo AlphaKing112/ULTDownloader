@@ -28,7 +28,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=5.0">
+    <link rel="stylesheet" href="style.css?v=5.1">
 </head>
 <body>
     <div class="app-container studio-app">
@@ -86,6 +86,11 @@
                         <i class="fa-solid fa-scissors"></i>
                         <span>VOD Clipper</span>
                         <span class="nav-count-badge hidden" id="nav-batch-count-badge">0</span>
+                    </button>
+                    <button class="nav-tab" data-tab="tab-emote-fetcher" title="VOD Emote Fetcher — AI Facial Expression Detector & Twitch Emote Studio">
+                        <i class="fa-regular fa-face-laugh-squint"></i>
+                        <span>VOD Emote Fetcher</span>
+                        <span class="nav-count-badge hidden" id="nav-emote-count-badge">0</span>
                     </button>
                     <button class="nav-tab" data-tab="tab-shorts-harvest" title="Bulk harvest YouTube Shorts from a channel">
                         <i class="fa-brands fa-youtube"></i>
@@ -160,6 +165,7 @@
                             <select id="mobile-tool-dropdown">
                                 <option value="tab-section-clipper" selected>✂️ VOD Clipper — Single Clip</option>
                                 <option value="tab-multi-section">📋 VOD Clipper — Batch Queue</option>
+                                <option value="tab-emote-fetcher">😂 VOD Emote Fetcher (Twitch Emote Studio)</option>
                                 <option value="tab-quick-download">⚡ Quick 4K Video Downloader</option>
                                 <option value="tab-shorts-harvest">▶️ YouTube Shorts Harvester</option>
                                 <option value="tab-silence-cutter">🪄 Audio Silence Cutter</option>
@@ -873,6 +879,83 @@
                         </div>
                     </div>
 
+                    <!-- TAB 10: VOD Emote Fetcher (AI Facial Expression Detector + Twitch Emote Studio) -->
+                    <div class="tool-view" id="tab-emote-fetcher">
+                        <p class="tool-description">Scans your Twitch, Kick, or YouTube VOD for peak facial expressions (Pog, Laugh, Rage, Sadge, Sus, Smug) using browser WebGL MediaPipe 52-Blendshapes, removes backgrounds, and exports Twitch-ready emotes.</p>
+
+                        <div class="form-group">
+                            <label for="emote-url"><i class="fa-solid fa-link"></i> VOD / Clip Link URL (Twitch, Kick, YouTube)</label>
+                            <div class="input-wrapper">
+                                <input type="url" id="emote-url" placeholder="Auto-syncs loaded VOD, or paste any Twitch / Kick / YT link..." required>
+                                <button type="button" class="btn-paste" onclick="pasteClipboard('emote-url')"><i class="fa-regular fa-clipboard"></i></button>
+                            </div>
+                        </div>
+
+                        <div class="form-group">
+                            <label for="emote-scan-scope"><i class="fa-solid fa-crosshairs"></i> Scan Strategy</label>
+                            <div class="select-wrapper">
+                                <select id="emote-scan-scope" onchange="updateEmoteScopeUI()">
+                                    <option value="range" selected>🎯 Scan Selected Time Range (1–2 fps High Detail)</option>
+                                    <option value="vod_smart">🔥 Smart VOD Scan (Uses Twitch Chat Hype Spikes + Even Sampling)</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div class="form-row" id="emote-range-row">
+                            <div class="form-group flex-1">
+                                <label for="emote-start"><i class="fa-regular fa-clock"></i> Start Time</label>
+                                <div class="input-wrapper">
+                                    <input type="text" id="emote-start" value="00:00:00" placeholder="00:00:00">
+                                </div>
+                            </div>
+                            <div class="form-group flex-1">
+                                <label for="emote-end"><i class="fa-regular fa-clock"></i> End Time</label>
+                                <div class="input-wrapper">
+                                    <input type="text" id="emote-end" value="00:02:00" placeholder="00:02:00">
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="emote-sync-row">
+                            <button type="button" class="btn btn-secondary btn-sm flex-1" onclick="syncEmoteRangeFromTimeline()" title="Copy Start & End markers from VOD Clipper timeline">
+                                <i class="fa-solid fa-arrows-rotate"></i> Sync from Timeline
+                            </button>
+                            <button type="button" class="btn btn-secondary btn-sm flex-1" onclick="grabCurrentFrameToEmoteStudio()" title="Send the current video frame straight into the Twitch Emote Editor">
+                                <i class="fa-solid fa-camera-retro" style="color:#a78bfa;"></i> Current Frame
+                            </button>
+                        </div>
+
+                        <div class="form-row margin-top-xs">
+                            <div class="form-group flex-1">
+                                <label for="emote-cam-region"><i class="fa-solid fa-crop"></i> Facecam Region</label>
+                                <div class="select-wrapper">
+                                    <select id="emote-cam-region">
+                                        <option value="full" selected>🖥️ Full Frame (Auto-Detect)</option>
+                                        <option value="top-left">↖️ Top-Left Webcam</option>
+                                        <option value="top-right">↗️ Top-Right Webcam</option>
+                                        <option value="bottom-left">↙️ Bottom-Left Webcam</option>
+                                        <option value="bottom-right">↘️ Bottom-Right Webcam</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="form-group flex-1">
+                                <label for="emote-frame-budget"><i class="fa-solid fa-bolt"></i> Scan Depth</label>
+                                <div class="select-wrapper">
+                                    <select id="emote-frame-budget">
+                                        <option value="36">⚡ Fast (36 frames)</option>
+                                        <option value="60" selected>🎯 Balanced (60 frames)</option>
+                                        <option value="96">🔍 Deep (96 frames)</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="emote-info-tip">
+                            <i class="fa-solid fa-wand-magic-sparkles" style="color:#a78bfa;"></i>
+                            <span><strong>Tip:</strong> Pick your streamer's webcam corner (e.g. Bottom-Left) when gaming so in-game NPCs don't steal emote slots. All face scoring &amp; background removal runs on your browser GPU!</span>
+                        </div>
+                    </div>
+
                 </div>
 
                 <!-- Sticky Action Button Footer -->
@@ -973,6 +1056,20 @@
 
                         <!-- Main Interactive Scrubber Track -->
                         <div class="clip-timeline-stage" id="clip-timeline-stage">
+                            <!-- Twitch VOD Chat-Spike Heatmap (Auto-loads on Twitch VODs!) -->
+                            <div class="clip-timeline-heatmap-wrap hidden" id="clip-timeline-heatmap-wrap">
+                                <div class="tl-heatmap-header">
+                                    <span class="tl-heatmap-title">
+                                        <i class="fa-solid fa-fire" style="color:#f97316;"></i>
+                                        <span id="tl-heatmap-status-text">Twitch Chat Hype Heatmap</span>
+                                    </span>
+                                    <div class="tl-heatmap-peaks" id="clip-timeline-peaks-bar"></div>
+                                </div>
+                                <div class="tl-heatmap-graph" id="clip-timeline-heatmap-graph" title="Click any chat spike to jump straight to that moment">
+                                    <svg id="clip-timeline-heatmap-svg" viewBox="0 0 1000 34" preserveAspectRatio="none"></svg>
+                                </div>
+                            </div>
+
                             <div class="clip-timeline-ticks" id="clip-timeline-ticks"></div>
                             <div class="clip-timeline-track" id="clip-timeline-track" role="slider" aria-label="VOD Clip Timeline">
                                 <div class="clip-timeline-rail">
@@ -1251,6 +1348,154 @@
                     </div>
                 </div>
 
+                <!-- VOD Emote Fetcher & Built-In Twitch Emote Studio (Wide Hero Stage Card) -->
+                <section class="panel emote-studio-card hidden" id="emote-studio-card">
+                    <div class="panel-header">
+                        <div class="header-title-group">
+                            <i class="fa-regular fa-face-laugh-squint header-icon" style="color:#f59e0b;"></i>
+                            <h2>VOD Emote Fetcher &amp; Twitch Emote Studio</h2>
+                        </div>
+                        <div class="emote-header-actions">
+                            <span class="vault-count-badge" id="emote-found-count-badge">0 expressions</span>
+                            <button type="button" class="btn-cancel-download hidden" id="btn-cancel-emote-scan" onclick="cancelEmoteScan()" title="Stop expression scan">
+                                <i class="fa-solid fa-stop"></i> Stop Scan
+                            </button>
+                            <button type="button" class="btn-icon" onclick="closeEmoteStudioCard()" title="Close Emote Studio">
+                                <i class="fa-solid fa-xmark"></i>
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Live Expression Scan Progress Strip -->
+                    <div class="emote-scan-progress-wrap hidden" id="emote-scan-progress-wrap">
+                        <div class="emote-scan-progress-top">
+                            <span id="emote-scan-status"><i class="fa-solid fa-spinner fa-spin"></i> Loading MediaPipe 52-Blendshape AI...</span>
+                            <strong id="emote-scan-pct">0%</strong>
+                        </div>
+                        <div class="progress-bar-track">
+                            <div class="progress-bar-fill" id="emote-scan-bar-fill" style="width: 0%;"></div>
+                        </div>
+                    </div>
+
+                    <!-- Interactive Twitch Emote Editor (Opens when clicking any candidate or Grab Current Frame) -->
+                    <div class="emote-editor-panel hidden" id="emote-editor-panel">
+                        <div class="emote-editor-left">
+                            <div class="emote-canvas-checker">
+                                <canvas id="emote-preview-canvas" width="224" height="224"></canvas>
+                            </div>
+                            <!-- Live 28px Twitch Dark & Light Chat Readability Preview -->
+                            <div class="emote-chat-previews">
+                                <div class="emote-chat-box dark-chat">
+                                    <span class="chat-mode-tag">Twitch Dark (28px)</span>
+                                    <div class="chat-line-sample">
+                                        <span class="chat-user" style="color:#a970ff;">Viewer1:</span>
+                                        <img id="emote-chat-dark-img" alt="Dark chat emote preview" width="28" height="28">
+                                        <img id="emote-chat-dark-img-2" alt="" width="28" height="28">
+                                        <span class="chat-txt">NO WAY</span>
+                                    </div>
+                                </div>
+                                <div class="emote-chat-box light-chat">
+                                    <span class="chat-mode-tag">Twitch Light (28px)</span>
+                                    <div class="chat-line-sample">
+                                        <span class="chat-user" style="color:#772ce8;">Mod:</span>
+                                        <img id="emote-chat-light-img" alt="Light chat emote preview" width="28" height="28">
+                                        <span class="chat-txt">CLIP IT</span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="emote-editor-right">
+                            <div class="emote-editor-top-bar">
+                                <div class="emote-editor-meta">
+                                    <span class="emote-badge-pill" id="emote-editor-expr-badge">😲 Pog / Shock</span>
+                                    <button type="button" class="tl-ctrl-btn" id="emote-editor-jump-btn" onclick="jumpToSelectedEmoteTimestamp()" title="Jump VOD player to this exact expression">
+                                        <i class="fa-solid fa-play" style="color:#22c55e;"></i> <span id="emote-editor-time">00:00:00</span>
+                                    </button>
+                                </div>
+                                <button type="button" class="btn-icon" onclick="document.getElementById('emote-editor-panel')?.classList.add('hidden')" title="Hide Editor">
+                                    <i class="fa-solid fa-xmark"></i>
+                                </button>
+                            </div>
+
+                            <div class="emote-sliders-grid">
+                                <label class="emote-slider-row">
+                                    <span>Zoom / Tightness <strong id="emote-zoom-val">1.00x</strong></span>
+                                    <input type="range" id="emote-zoom-slider" min="0.7" max="2.2" step="0.05" value="1.0" oninput="renderSelectedEmotePreview()">
+                                </label>
+                                <label class="emote-slider-row">
+                                    <span>Horizontal <strong id="emote-ox-val">0%</strong></span>
+                                    <input type="range" id="emote-offset-x" min="-35" max="35" step="1" value="0" oninput="renderSelectedEmotePreview()">
+                                </label>
+                                <label class="emote-slider-row">
+                                    <span>Vertical <strong id="emote-oy-val">0%</strong></span>
+                                    <input type="range" id="emote-offset-y" min="-35" max="35" step="1" value="0" oninput="renderSelectedEmotePreview()">
+                                </label>
+                            </div>
+
+                            <!-- 1-Click Background Removal & Sticker Outline -->
+                            <div class="emote-fx-row">
+                                <button type="button" class="btn btn-secondary btn-sm" id="emote-bg-remove-btn" onclick="toggleEmoteBgRemoval()">
+                                    <i class="fa-solid fa-wand-magic-sparkles"></i> <span>Remove Background (AI)</span>
+                                </button>
+                                <div class="emote-outline-picker" title="Add crisp sticker outline for dark Twitch chat readability">
+                                    <span class="emote-fx-label">Outline:</span>
+                                    <button type="button" class="outline-swatch active" data-outline="none" onclick="setEmoteOutlineColor('none')" title="No outline">✕</button>
+                                    <button type="button" class="outline-swatch" data-outline="#ffffff" style="background:#ffffff;" onclick="setEmoteOutlineColor('#ffffff')" title="White sticker outline"></button>
+                                    <button type="button" class="outline-swatch" data-outline="#9146ff" style="background:#9146ff;" onclick="setEmoteOutlineColor('#9146ff')" title="Twitch Purple outline"></button>
+                                    <button type="button" class="outline-swatch" data-outline="#06b6d4" style="background:#06b6d4;" onclick="setEmoteOutlineColor('#06b6d4')" title="Neon Cyan outline"></button>
+                                    <button type="button" class="outline-swatch" data-outline="#000000" style="background:#000000;border-color:#64748b;" onclick="setEmoteOutlineColor('#000000')" title="Black outline"></button>
+                                    <input type="range" id="emote-outline-slider" min="2" max="10" step="1" value="5" oninput="renderSelectedEmotePreview()" title="Outline thickness">
+                                </div>
+                            </div>
+
+                            <!-- Static Twitch Emote PNG Exports (112 / 56 / 28 / 512) -->
+                            <div class="emote-export-section">
+                                <div class="emote-export-title">Static PNG Export (Transparent · Twitch &amp; 7TV Ready)</div>
+                                <div class="emote-export-btns">
+                                    <button type="button" class="btn btn-primary btn-sm" onclick="exportTwitchEmotePack()">
+                                        <i class="fa-solid fa-download"></i> Twitch Pack (112+56+28px)
+                                    </button>
+                                    <button type="button" class="btn btn-secondary btn-sm" onclick="exportSingleEmotePng(512)" title="High-res 512x512 PNG for 7TV / BTTV / FFZ">
+                                        <i class="fa-solid fa-image"></i> 512px (7TV)
+                                    </button>
+                                    <button type="button" class="btn btn-secondary btn-sm" onclick="exportSingleEmotePng(112)">112px <small id="emote-size-112">--</small></button>
+                                    <button type="button" class="btn btn-secondary btn-sm" onclick="exportSingleEmotePng(56)">56px <small id="emote-size-56">--</small></button>
+                                    <button type="button" class="btn btn-secondary btn-sm" onclick="exportSingleEmotePng(28)">28px <small id="emote-size-28">--</small></button>
+                                </div>
+                            </div>
+
+                            <!-- Animated 1.5s Emote Export (GIF / WebP via FFmpeg) -->
+                            <div class="emote-export-section">
+                                <div class="emote-export-title">Animated 1.5s Reaction Emote (Clipped Around Peak Frame)</div>
+                                <div class="emote-export-btns">
+                                    <button type="button" class="btn btn-secondary btn-sm" id="btn-export-anim-gif" onclick="exportAnimatedEmote('gif')">
+                                        <i class="fa-solid fa-film" style="color:#f59e0b;"></i> 1.5s Animated GIF (Twitch 112px)
+                                    </button>
+                                    <button type="button" class="btn btn-secondary btn-sm" id="btn-export-anim-webp" onclick="exportAnimatedEmote('webp')">
+                                        <i class="fa-solid fa-bolt" style="color:#06b6d4;"></i> 1.5s Animated WebP (7TV 256px)
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Expression Archetype Filter Pills -->
+                    <div class="emote-filter-pills" id="emote-filter-pills">
+                        <button type="button" class="emote-filter-pill active" data-expr="all" onclick="filterEmoteCandidates('all')">All</button>
+                        <button type="button" class="emote-filter-pill" data-expr="pog" onclick="filterEmoteCandidates('pog')">😲 Pog / Shock</button>
+                        <button type="button" class="emote-filter-pill" data-expr="laugh" onclick="filterEmoteCandidates('laugh')">😂 Laugh / KEKW</button>
+                        <button type="button" class="emote-filter-pill" data-expr="rage" onclick="filterEmoteCandidates('rage')">😡 Rage</button>
+                        <button type="button" class="emote-filter-pill" data-expr="sadge" onclick="filterEmoteCandidates('sadge')">😢 Sadge</button>
+                        <button type="button" class="emote-filter-pill" data-expr="sus" onclick="filterEmoteCandidates('sus')">🤨 Sus</button>
+                        <button type="button" class="emote-filter-pill" data-expr="smug" onclick="filterEmoteCandidates('smug')">😏 Smug</button>
+                        <button type="button" class="emote-filter-pill" data-expr="kiss" onclick="filterEmoteCandidates('kiss')">😗 Ooo / Kiss</button>
+                    </div>
+
+                    <!-- Ranked Expression Candidates Grid -->
+                    <div class="emote-candidates-grid" id="emote-candidates-grid"></div>
+                </section>
+
                 <!-- Streamer Media Vault Panel (Wide Hero Grid) -->
                 <section class="panel channel-media-vault-panel hidden" id="channel-media-vault-panel">
                     <div class="panel-header">
@@ -1418,6 +1663,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-    <script src="app.js?v=6.0"></script>
+    <script src="app.js?v=6.1"></script>
 </body>
 </html>

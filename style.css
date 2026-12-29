@@ -4860,3 +4860,521 @@ input[type="number"] {
         display: none;
     }
 }
+
+/* =========================================================================
+   TWITCH VOD CHAT-SPIKE HEATMAP ON TIMELINE
+   ========================================================================= */
+.clip-timeline-heatmap-wrap {
+    margin-bottom: 6px;
+    padding: 6px 8px 5px;
+    border-radius: 8px;
+    background: rgba(10, 12, 24, 0.82);
+    border: 1px solid rgba(145, 70, 255, 0.25);
+}
+
+.clip-timeline-heatmap-wrap.hidden {
+    display: none;
+}
+
+.tl-heatmap-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 5px;
+}
+
+.tl-heatmap-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #e2e8f0;
+    white-space: nowrap;
+}
+
+.tl-heatmap-peaks {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+}
+
+.tl-peak-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    font-weight: 600;
+    color: #fed7aa;
+    background: rgba(249, 115, 22, 0.16);
+    border: 1px solid rgba(249, 115, 22, 0.42);
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.tl-peak-chip:hover {
+    background: rgba(249, 115, 22, 0.32);
+    border-color: #fb923c;
+    color: #fff;
+    transform: translateY(-1px);
+}
+
+.tl-peak-chip .peak-tok {
+    font-family: 'Inter', sans-serif;
+    color: #fde047;
+    max-width: 72px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tl-heatmap-graph {
+    position: relative;
+    height: 34px;
+    width: 100%;
+    cursor: pointer;
+    border-radius: 5px;
+    overflow: hidden;
+    background: rgba(15, 23, 42, 0.6);
+}
+
+.tl-heatmap-graph svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+}
+
+/* =========================================================================
+   VOD EMOTE FETCHER & TWITCH EMOTE STUDIO
+   ========================================================================= */
+.emote-sync-row {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.emote-info-tip {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 9px 11px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    background: rgba(124, 58, 237, 0.08);
+    border: 1px solid rgba(139, 92, 246, 0.24);
+}
+
+.emote-studio-card {
+    border: 1px solid rgba(245, 158, 11, 0.32);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5), 0 0 24px rgba(124, 58, 237, 0.14);
+}
+
+.emote-studio-card.hidden {
+    display: none !important;
+}
+
+.emote-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.emote-scan-progress-wrap {
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: rgba(10, 12, 22, 0.85);
+    border: 1px solid rgba(167, 139, 250, 0.28);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+}
+
+.emote-scan-progress-wrap.hidden {
+    display: none;
+}
+
+.emote-scan-progress-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: #e2e8f0;
+}
+
+/* Interactive Emote Editor */
+.emote-editor-panel {
+    display: grid;
+    grid-template-columns: 244px minmax(0, 1fr);
+    gap: 16px;
+    padding: 14px;
+    border-radius: 12px;
+    background: rgba(10, 12, 24, 0.92);
+    border: 1px solid rgba(167, 139, 250, 0.38);
+}
+
+.emote-editor-panel.hidden {
+    display: none;
+}
+
+.emote-editor-left {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    align-items: center;
+}
+
+.emote-canvas-checker {
+    width: 224px;
+    height: 224px;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid rgba(167, 139, 250, 0.45);
+    background-color: #181a24;
+    background-image:
+        linear-gradient(45deg, #252836 25%, transparent 25%),
+        linear-gradient(-45deg, #252836 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, #252836 75%),
+        linear-gradient(-45deg, transparent 75%, #252836 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5);
+}
+
+.emote-canvas-checker canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+}
+
+.emote-chat-previews {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.emote-chat-box {
+    padding: 6px 9px;
+    border-radius: 8px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.emote-chat-box.dark-chat {
+    background: #18181b;
+    color: #efeff1;
+}
+
+.emote-chat-box.light-chat {
+    background: #f7f7f8;
+    color: #1f1f23;
+}
+
+.chat-mode-tag {
+    font-size: 9.5px;
+    font-weight: 700;
+    opacity: 0.65;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+}
+
+.chat-line-sample {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.chat-line-sample img {
+    width: 28px;
+    height: 28px;
+    object-fit: contain;
+    vertical-align: middle;
+}
+
+.emote-editor-right {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+}
+
+.emote-editor-top-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.emote-editor-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.emote-badge-pill {
+    font-size: 12px;
+    font-weight: 700;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fde68a;
+}
+
+.emote-sliders-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+}
+
+.emote-slider-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+
+.emote-slider-row span {
+    display: flex;
+    justify-content: space-between;
+}
+
+.emote-slider-row strong {
+    font-family: 'JetBrains Mono', monospace;
+    color: #e2e8f0;
+}
+
+.emote-slider-row input[type="range"] {
+    width: 100%;
+    accent-color: var(--accent-purple);
+}
+
+.emote-fx-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid var(--border-color);
+}
+
+.emote-fx-row .btn.bg-active {
+    background: rgba(34, 197, 94, 0.22) !important;
+    border-color: #22c55e !important;
+    color: #bbf7d0 !important;
+}
+
+.emote-outline-picker {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.emote-fx-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.outline-swatch {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 2px solid rgba(148, 163, 184, 0.45);
+    background: rgba(15, 23, 42, 0.9);
+    color: var(--text-secondary);
+    font-size: 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.outline-swatch.active {
+    transform: scale(1.16);
+    border-color: #22d3ee !important;
+    box-shadow: 0 0 8px rgba(34, 211, 238, 0.7);
+}
+
+#emote-outline-slider {
+    width: 68px;
+    accent-color: var(--accent-cyan);
+}
+
+.emote-export-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.emote-export-title {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: var(--text-muted);
+}
+
+.emote-export-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.emote-export-btns small {
+    opacity: 0.72;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    margin-left: 3px;
+}
+
+/* Expression Filter Pills & Candidates Grid */
+.emote-filter-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.emote-filter-pill {
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    background: rgba(15, 23, 42, 0.78);
+    border: 1px solid var(--border-color);
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.emote-filter-pill:hover {
+    color: #fff;
+    border-color: var(--accent-purple-light);
+}
+
+.emote-filter-pill.active {
+    color: #fff;
+    background: rgba(124, 58, 237, 0.3);
+    border-color: rgba(167, 139, 250, 0.7);
+}
+
+.emote-candidates-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+    gap: 10px;
+    max-height: 460px;
+    overflow-y: auto;
+    padding-right: 4px;
+}
+
+.emote-cand-card {
+    background: rgba(13, 15, 26, 0.94);
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    cursor: pointer;
+    transition: all 0.16s ease;
+}
+
+.emote-cand-card:hover {
+    border-color: var(--accent-purple-light);
+    transform: translateY(-2px);
+    box-shadow: 0 6px 18px rgba(124, 58, 237, 0.22);
+}
+
+.emote-cand-card.selected {
+    border-color: #22d3ee;
+    box-shadow: 0 0 0 1px #22d3ee, 0 8px 22px rgba(6, 182, 212, 0.25);
+}
+
+.emote-cand-thumb {
+    position: relative;
+    aspect-ratio: 1 / 1;
+    background: #07080f;
+    overflow: hidden;
+}
+
+.emote-cand-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.emote-cand-score {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: rgba(9, 10, 18, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    color: #fde68a;
+}
+
+.emote-cand-ts {
+    position: absolute;
+    bottom: 6px;
+    left: 6px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: rgba(9, 10, 18, 0.86);
+    color: #67e8f9;
+    border: 1px solid rgba(6, 182, 212, 0.35);
+}
+
+.emote-cand-info {
+    padding: 7px 9px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #e2e8f0;
+}
+
+.emote-cand-empty {
+    grid-column: 1 / -1;
+    padding: 24px 16px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 12.5px;
+}
+
+@media (max-width: 760px) {
+    .emote-editor-panel {
+        grid-template-columns: 1fr;
+    }
+    .emote-sliders-grid {
+        grid-template-columns: 1fr;
+    }
+}
