@@ -2298,7 +2298,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 height: '100%',
                 width: '100%',
                 videoId: ytId,
-                playerVars: { autoplay: 0, enablejsapi: 1 },
+                playerVars: { autoplay: 0, enablejsapi: 1, iv_load_policy: 3, rel: 0, playsinline: 1 },
                 events: {
                     onReady: () => {
                         try {
@@ -4788,42 +4788,33 @@ document.addEventListener('DOMContentLoaded', () => {
             return null;
         }
 
-        // Optional seek if a specific timestamp was requested (e.g. from bot-blocked banner)
-        const targetSec = requestedTime ? parseSimpleTimestampToSec(requestedTime) : 0;
-        const curSecBefore = getPlayerCurrentTime();
-        if (targetSec > 0 && Math.abs(targetSec - curSecBefore) > 1.5) {
-            try {
-                if (activePlayerType === 'youtube' && ytPlayerInstance && typeof ytPlayerInstance.seekTo === 'function') {
-                    ytPlayerInstance.seekTo(targetSec, true);
-                    await new Promise(r => setTimeout(r, 750));
-                } else {
-                    const directVid = container.querySelector('video');
-                    if (directVid) {
-                        directVid.currentTime = targetSec;
-                        await new Promise(r => setTimeout(r, 450));
-                    }
-                }
-            } catch (e) {}
-        }
-
-        const liveSec = getPlayerCurrentTime();
-        const effectiveSec = liveSec > 0 ? liveSec : targetSec;
-        const timeStr = effectiveSec > 0 ? formatSecondsToHHMMSS(effectiveSec) : (requestedTime || '00:00:00');
-        const safeTs = timeStr.replace(/:/g, '-');
-        const filename = `${cleanTitle}_snap_${safeTs}.${chosenFormat}`;
+        // Determine target timestamp BEFORE the browser Share dialog opens (so time doesn't drift while clicking Share)
+        const requestedSec = requestedTime ? parseSimpleTimestampToSec(requestedTime) : 0;
+        const initialPlayerSec = getPlayerCurrentTime();
+        const targetSec = requestedSec > 0 ? requestedSec : initialPlayerSec;
 
         const btn = document.getElementById('btn-player-region-capture');
         const origHtml = btn ? btn.innerHTML : '';
-        if (btn) {
-            btn.disabled = true;
-            btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>Capturing...</span>`;
-        }
+        const setBtnStatus = (text) => {
+            if (btn) {
+                btn.disabled = true;
+                btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>${text}</span>`;
+            }
+        };
+        setBtnStatus('Capturing...');
 
         try {
-            // Fast path A: Direct HTML5 <video> element (zero browser prompt when CORS permits)
+            // Fast path A: Direct HTML5 <video> element (zero browser prompt, 0% player UI when CORS permits)
             const directVideo = container.querySelector('video');
             if (directVideo && directVideo.videoWidth > 0 && directVideo.videoHeight > 0 && directVideo.readyState >= 2) {
                 try {
+                    if (requestedSec > 0 && Math.abs(requestedSec - directVideo.currentTime) > 1.2) {
+                        directVideo.currentTime = requestedSec;
+                        await new Promise(r => setTimeout(r, 450));
+                    }
+                    const exactSec = directVideo.currentTime || targetSec;
+                    const exactTimeStr = exactSec > 0 ? formatSecondsToHHMMSS(exactSec) : (requestedTime || '00:00:00');
+                    const exactFilename = `${cleanTitle}_snap_${exactTimeStr.replace(/:/g, '-')}.${chosenFormat}`;
                     const c = document.createElement('canvas');
                     c.width = directVideo.videoWidth;
                     c.height = directVideo.videoHeight;
@@ -4831,12 +4822,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     ctx.drawImage(directVideo, 0, 0, c.width, c.height);
                     const dataUrl = c.toDataURL(outMime, 0.95);
                     if (dataUrl && dataUrl.length > 2000) {
-                        renderCapturedThumbPreview(dataUrl, filename, timeStr, true, {
+                        renderCapturedThumbPreview(dataUrl, exactFilename, exactTimeStr, true, {
                             source: 'browser-canvas',
                             qualityLabel: `Direct Player Canvas (${c.width}x${c.height} · No Cookies)`,
                             ext: chosenFormat
                         }, activeUrl);
-                        logToConsole(`[Live Snap] Captured native ${c.width}x${c.height} frame directly from HTML5 player at ${timeStr}!`, 'success');
+                        logToConsole(`[Live Snap] Captured native ${c.width}x${c.height} frame directly from HTML5 player at ${exactTimeStr}!`, 'success');
                         return lastCapturedThumbData;
                     }
                 } catch (corsErr) {
@@ -4844,7 +4835,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
-            // Fast path B: Browser Region Capture API (CropTarget.fromElement + getDisplayMedia preferCurrentTab)
+            // Fast path B: Browser Region Capture API (CropTarget.fromElement + YouTube UI auto-hide + cursor shield)
             if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
                 logToConsole('[Live Snap] Browser tab capture is not supported on this device/browser (use desktop Chrome, Edge, or Brave).', 'warning');
                 return null;
@@ -4854,9 +4845,9 @@ document.addEventListener('DOMContentLoaded', () => {
             container.scrollIntoView({ behavior: 'instant', block: 'center' });
             await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 
-            logToConsole('[Live Snap] Select "This Tab" and click Share to grab an instant cookie-free HD frame from the player...', 'info');
+            logToConsole('[Live Snap] Select "This Tab" and click Share — player UI & cursor will auto-hide for a clean HD frame...', 'info');
             const stream = await navigator.mediaDevices.getDisplayMedia({
-                video: { displaySurface: 'browser', frameRate: { ideal: 30, max: 30 } },
+                video: { displaySurface: 'browser', frameRate: { ideal: 30, max: 30 }, cursor: 'never' },
                 audio: false,
                 preferCurrentTab: true,
                 selfBrowserSurface: 'include',
@@ -4865,6 +4856,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const [track] = stream.getVideoTracks();
             let usedRegionCrop = false;
+            let shieldEl = null;
+            let iframeEl = null;
+            let prevIframePointerEvents = '';
+            let ytRestoreState = null;
+
             try {
                 if (track && typeof window.CropTarget !== 'undefined' && typeof window.CropTarget.fromElement === 'function' && typeof track.cropTo === 'function') {
                     try {
@@ -4893,9 +4889,82 @@ document.addEventListener('DOMContentLoaded', () => {
                     };
                 });
 
-                // Wait briefly for browser Share dialog fade-out and CropTarget compositor frame
-                await new Promise(r => setTimeout(r, 280));
+                // Place transparent hover-blocking shield over the player & hide cursor so mouse hover never keeps UI visible
+                document.documentElement.classList.add('live-snap-cursor-hidden');
+                iframeEl = container.querySelector('iframe');
+                if (iframeEl) {
+                    prevIframePointerEvents = iframeEl.style.pointerEvents || '';
+                    iframeEl.style.pointerEvents = 'none';
+                }
+                shieldEl = document.createElement('div');
+                shieldEl.className = 'player-capture-shield';
+                container.appendChild(shieldEl);
+
+                // Clean UI auto-hide for YouTube IFrame:
+                // YouTube hides top title, center pause icon, seekbar & "More videos" shelf after ~3.5s of untouched unhovered playback.
+                // Using 0.25x playback speed from (targetSec - 1.0s) lets all UI fade out completely while landing right on targetSec!
+                if (activePlayerType === 'youtube' && ytPlayerInstance && typeof ytPlayerInstance.playVideo === 'function') {
+                    const origState = typeof ytPlayerInstance.getPlayerState === 'function' ? ytPlayerInstance.getPlayerState() : 2;
+                    const origVol = typeof ytPlayerInstance.getVolume === 'function' ? ytPlayerInstance.getVolume() : 100;
+                    const origMuted = typeof ytPlayerInstance.isMuted === 'function' ? ytPlayerInstance.isMuted() : false;
+                    const origRate = typeof ytPlayerInstance.getPlaybackRate === 'function' ? ytPlayerInstance.getPlaybackRate() : 1;
+                    ytRestoreState = { origState, origVol, origMuted, origRate, targetSec };
+
+                    const preRollSec = Math.max(0, targetSec - 1.05);
+                    try {
+                        // Use setVolume(0) instead of mute() when unmuted so YouTube doesn't pop up a "Tap to unmute" pill
+                        if (!origMuted && typeof ytPlayerInstance.setVolume === 'function') {
+                            ytPlayerInstance.setVolume(0);
+                        }
+                        if (typeof ytPlayerInstance.setPlaybackRate === 'function') {
+                            ytPlayerInstance.setPlaybackRate(0.25);
+                        }
+                        if (typeof ytPlayerInstance.seekTo === 'function') {
+                            ytPlayerInstance.seekTo(preRollSec, true);
+                        }
+                        ytPlayerInstance.playVideo();
+                    } catch (e) {}
+
+                    // Wait up to 4.5s for playback to actually start (not buffering/paused)
+                    setBtnStatus('Pre-rolling clean frame...');
+                    const playWaitStart = Date.now();
+                    let triedMutedFallback = false;
+                    let startPlayTime = getPlayerCurrentTime();
+                    while (Date.now() - playWaitStart < 4500) {
+                        const st = typeof ytPlayerInstance.getPlayerState === 'function' ? ytPlayerInstance.getPlayerState() : -1;
+                        const nowT = getPlayerCurrentTime();
+                        if (st === 1 && (nowT !== startPlayTime || Date.now() - playWaitStart > 800)) {
+                            break;
+                        }
+                        if (!triedMutedFallback && Date.now() - playWaitStart > 1400 && st !== 1) {
+                            triedMutedFallback = true;
+                            try {
+                                if (typeof ytPlayerInstance.mute === 'function') ytPlayerInstance.mute();
+                                ytPlayerInstance.playVideo();
+                            } catch (e) {}
+                        }
+                        await new Promise(r => setTimeout(r, 150));
+                    }
+
+                    // Keep player completely untouched & unhovered for ~4.2s so YouTube's .ytp-autohide fades ALL controls & title out
+                    const hideWaitMs = 4200;
+                    const hideStart = Date.now();
+                    while (Date.now() - hideStart < hideWaitMs) {
+                        const remSec = Math.max(1, Math.ceil((hideWaitMs - (Date.now() - hideStart)) / 1000));
+                        setBtnStatus(`Hiding UI (${remSec}s)...`);
+                        await new Promise(r => setTimeout(r, 200));
+                    }
+                } else {
+                    // Twitch / Kick iframe: give hover overlays ~2.4s to auto-fade while cursor is hidden
+                    setBtnStatus('Hiding UI...');
+                    await new Promise(r => setTimeout(r, 2400));
+                }
+
                 await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+                const snappedSec = getPlayerCurrentTime() || targetSec;
+                const timeStr = snappedSec > 0 ? formatSecondsToHHMMSS(snappedSec) : (requestedTime || '00:00:00');
+                const filename = `${cleanTitle}_snap_${timeStr.replace(/:/g, '-')}.${chosenFormat}`;
 
                 const vw = capVideo.videoWidth;
                 const vh = capVideo.videoHeight;
@@ -4934,15 +5003,34 @@ document.addEventListener('DOMContentLoaded', () => {
                 const capturedTimeLabel = timeStr === '00:00:00' ? 'Live Frame' : timeStr;
                 renderCapturedThumbPreview(dataUrl, filename, capturedTimeLabel, true, {
                     source: 'browser-region',
-                    qualityLabel: `Browser Live Snap (${canvas.width}x${canvas.height} · No Cookies)`,
+                    qualityLabel: `Clean Browser Live Snap (${canvas.width}x${canvas.height} · No Cookies)`,
                     ext: chosenFormat
                 }, activeUrl);
-                logToConsole(`[Live Snap] Captured ${canvas.width}x${canvas.height} ${chosenFormat.toUpperCase()} frame directly from browser player (no cookies used)!`, 'success');
+                logToConsole(`[Live Snap] Captured clean ${canvas.width}x${canvas.height} ${chosenFormat.toUpperCase()} frame at ${capturedTimeLabel} (UI hidden, no cookies)!`, 'success');
                 return lastCapturedThumbData;
             } finally {
                 try {
                     stream.getTracks().forEach(t => t.stop());
                 } catch (e) {}
+                document.documentElement.classList.remove('live-snap-cursor-hidden');
+                if (shieldEl && shieldEl.parentNode) shieldEl.parentNode.removeChild(shieldEl);
+                if (iframeEl) iframeEl.style.pointerEvents = prevIframePointerEvents;
+                if (ytRestoreState && ytPlayerInstance) {
+                    try {
+                        if (typeof ytPlayerInstance.setPlaybackRate === 'function') {
+                            ytPlayerInstance.setPlaybackRate(ytRestoreState.origRate || 1);
+                        }
+                        if (ytRestoreState.origMuted) {
+                            if (typeof ytPlayerInstance.mute === 'function') ytPlayerInstance.mute();
+                        } else {
+                            if (typeof ytPlayerInstance.unMute === 'function') ytPlayerInstance.unMute();
+                            if (typeof ytPlayerInstance.setVolume === 'function') ytPlayerInstance.setVolume(ytRestoreState.origVol);
+                        }
+                        if (ytRestoreState.origState !== 1 && typeof ytPlayerInstance.pauseVideo === 'function') {
+                            ytPlayerInstance.pauseVideo();
+                        }
+                    } catch (e) {}
+                }
             }
         } catch (err) {
             if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
