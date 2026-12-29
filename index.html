@@ -28,62 +28,37 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=4.4">
+    <link rel="stylesheet" href="style.css?v=5.0">
 </head>
 <body>
-    <div class="app-container">
-        <!-- Top Navigation Bar -->
-        <header class="top-nav">
-            <div class="logo-area">
-                <div class="logo-icon-wrapper">
-                    <i class="fa-solid fa-bolt logo-icon"></i>
+    <div class="app-container studio-app">
+        <!-- Single-Row Compact Studio Top Bar -->
+        <header class="top-nav studio-topbar">
+            <div class="topbar-left">
+                <button type="button" class="btn-sidebar-toggle" id="btn-toggle-sidebar" onclick="toggleStudioSidebar()" title="Collapse / Expand Navigation Sidebar">
+                    <i class="fa-solid fa-bars"></i>
+                </button>
+                <div class="logo-area">
+                    <div class="logo-icon-wrapper">
+                        <i class="fa-solid fa-bolt logo-icon"></i>
+                    </div>
+                    <div class="logo-titles">
+                        <span class="logo-text">ULTRA DOWNLOADER</span>
+                        <span class="logo-sub">Creator Studio</span>
+                    </div>
                 </div>
-                <div class="logo-titles">
-                    <span class="logo-text">ULTRA DOWNLOADER</span>
-                    <span class="logo-sub">Studio v3.0</span>
+                <span class="topbar-divider"></span>
+                <div class="topbar-active-crumb" id="topbar-active-crumb">
+                    <i class="fa-solid fa-scissors" id="topbar-crumb-icon"></i>
+                    <span id="topbar-active-tool-label">VOD Clipper Studio</span>
                 </div>
             </div>
-            
-            <nav class="nav-tabs" id="main-nav-tabs">
-                <button class="nav-tab active" data-tab="tab-quick-download" title="Option 2: Download YT/TikTok Link">
-                    <i class="fa-solid fa-cloud-arrow-down"></i>
-                    <span>Quick Video</span>
-                </button>
-                <button class="nav-tab" data-tab="tab-section-clipper" title="Option 3 & 4: Download Kick/YT Section">
-                    <i class="fa-solid fa-scissors"></i>
-                    <span>Section Clip</span>
-                </button>
-                <button class="nav-tab" data-tab="tab-multi-section" title="Option 8: Download Multiple Sections">
-                    <i class="fa-solid fa-list-check"></i>
-                    <span>Multi-Section</span>
-                </button>
-                <button class="nav-tab" data-tab="tab-shorts-harvest" title="Option 7: Download Channel Shorts">
-                    <i class="fa-brands fa-youtube"></i>
-                    <span>Shorts Harvester</span>
-                </button>
-                <button class="nav-tab" data-tab="tab-silence-cutter" title="Option 6: Audio Silence Cutter">
-                    <i class="fa-solid fa-wand-magic-sparkles"></i>
-                    <span>Silence Cutter</span>
-                </button>
-                <button class="nav-tab" data-tab="tab-file-converter" title="Option 5: Convert to MP4">
-                    <i class="fa-solid fa-file-video"></i>
-                    <span>MP4 Converter</span>
-                </button>
-                <button class="nav-tab" data-tab="tab-yt-tags" title="Option 9 & 10: Tags & Transcript Analyzer">
-                    <i class="fa-solid fa-tags"></i>
-                    <span>Tags & AI</span>
-                </button>
-                <button class="nav-tab" data-tab="tab-yt-thumbnail" title="Option 11: Get YT Thumbnail">
-                    <i class="fa-regular fa-image"></i>
-                    <span>Thumbnail</span>
-                </button>
-                <button class="nav-tab" data-tab="tab-hdd-mirror" title="Option 1: Mirror Folder to HDD">
-                    <i class="fa-solid fa-hard-drive"></i>
-                    <span>HDD Mirror</span>
-                </button>
-            </nav>
 
             <div class="nav-right-actions">
+                <button type="button" class="gpu-status-btn" id="btn-gpu-toggle" onclick="toggleGpuEncodingPreference()" title="Hardware GPU encoder acceleration (auto-detects NVIDIA NVENC / AMD AMF / Intel QSV locally; CPU fallback on Render)">
+                    <i class="fa-solid fa-microchip"></i>
+                    <span id="nav-gpu-status-text">CPU x264</span>
+                </button>
                 <button type="button" class="cookie-status-btn" id="btn-open-cookie-modal" onclick="openCookieModal()" title="Manage YouTube Cookies (for cloud hosts like Render)">
                     <i class="fa-solid fa-cookie-bite"></i>
                     <span id="nav-cookie-status-text">Cookies</span>
@@ -95,41 +70,112 @@
             </div>
         </header>
 
-        <!-- Main Content Area -->
-        <main class="dashboard-grid">
-            <!-- Left Column: Controls & Dynamic Tool Forms -->
-            <section class="panel control-panel">
-                <div class="panel-header">
-                    <div class="header-title-group">
-                        <i class="fa-solid fa-sliders header-icon" id="tool-header-icon"></i>
-                        <h2 id="tab-title">Quick Video Downloader</h2>
-                    </div>
-                    <span class="badge option-badge" id="option-number-badge">Option #2</span>
-                </div>
+        <!-- Studio Workspace Shell: Left Sidebar + Center Hero Stage + Right Inspector -->
+        <div class="studio-workspace" id="studio-workspace">
+            <div class="sidebar-backdrop" id="sidebar-backdrop" onclick="closeMobileSidebar()"></div>
 
-                <!-- Mobile Tool Selector (Visible on mobile screens so all options are 100% accessible) -->
-                <div class="mobile-tool-select-wrapper">
-                    <label for="mobile-tool-dropdown"><i class="fa-solid fa-toolbox"></i> Select Studio Tool:</label>
-                    <div class="select-wrapper">
-                        <select id="mobile-tool-dropdown">
-                            <option value="tab-quick-download">⚡ Quick Video Downloader (Option #2)</option>
-                            <option value="tab-section-clipper">✂️ Section Clip Extractor (Option #3 & #4)</option>
-                            <option value="tab-multi-section">📋 Multi-Section Batch Clipper (Option #8)</option>
-                            <option value="tab-shorts-harvest">▶️ YouTube Shorts Harvester (Option #7)</option>
-                            <option value="tab-silence-cutter">🪄 Audio Silence Cutter (Option #6)</option>
-                            <option value="tab-file-converter">🎥 Media MP4 Converter (Option #5)</option>
-                            <option value="tab-yt-tags">🏷️ Tags & AI Transcript (Option #9 & #10)</option>
-                            <option value="tab-yt-thumbnail">🖼️ YouTube Thumbnail Grabber (Option #11)</option>
-                            <option value="tab-hdd-mirror">💽 HDD Directory Mirror (Option #1)</option>
-                        </select>
+            <!-- Left Grouped Navigation Sidebar -->
+            <aside class="studio-sidebar" id="studio-sidebar">
+                <nav class="nav-tabs studio-nav-vertical" id="main-nav-tabs">
+                    <div class="nav-group-label">Clip &amp; Download</div>
+                    <button class="nav-tab" data-tab="tab-quick-download" title="Download full 4K/1080p video or audio">
+                        <i class="fa-solid fa-cloud-arrow-down"></i>
+                        <span>Quick Video</span>
+                    </button>
+                    <button class="nav-tab active" data-tab="tab-section-clipper" title="VOD Clipper Studio — Single & Batch Clipping with Visual Markers">
+                        <i class="fa-solid fa-scissors"></i>
+                        <span>VOD Clipper</span>
+                        <span class="nav-count-badge hidden" id="nav-batch-count-badge">0</span>
+                    </button>
+                    <button class="nav-tab" data-tab="tab-shorts-harvest" title="Bulk harvest YouTube Shorts from a channel">
+                        <i class="fa-brands fa-youtube"></i>
+                        <span>Shorts Harvester</span>
+                    </button>
+
+                    <div class="nav-group-label">Edit &amp; Convert</div>
+                    <button class="nav-tab" data-tab="tab-silence-cutter" title="Strip dead air & silent pauses automatically">
+                        <i class="fa-solid fa-wand-magic-sparkles"></i>
+                        <span>Silence Cutter</span>
+                    </button>
+                    <button class="nav-tab" data-tab="tab-file-converter" title="Remux or GPU-encode local media to MP4 / MP3">
+                        <i class="fa-solid fa-file-video"></i>
+                        <span>MP4 Converter</span>
+                    </button>
+
+                    <div class="nav-group-label">Analyze &amp; Tools</div>
+                    <button class="nav-tab" data-tab="tab-yt-tags" title="Extract tags, channel metadata & Whisper AI speaker transcripts">
+                        <i class="fa-solid fa-tags"></i>
+                        <span>Tags &amp; AI</span>
+                    </button>
+                    <button class="nav-tab" data-tab="tab-yt-thumbnail" title="Capture HD cover thumbnails or exact video frames">
+                        <i class="fa-regular fa-image"></i>
+                        <span>Frame Grabber</span>
+                    </button>
+                    <button class="nav-tab" data-tab="tab-hdd-mirror" title="Mirror local downloads folder to external HDD (Windows)">
+                        <i class="fa-solid fa-hard-drive"></i>
+                        <span>HDD Backup</span>
+                    </button>
+                </nav>
+
+                <div class="sidebar-footer-hints">
+                    <div class="sidebar-hint-title"><i class="fa-regular fa-keyboard"></i> Timeline Keys</div>
+                    <div class="sidebar-key-grid">
+                        <span><kbd>I</kbd> Start</span>
+                        <span><kbd>O</kbd> End</span>
+                        <span><kbd>P</kbd> Loop</span>
+                        <span><kbd>]</kbd> Test End</span>
                     </div>
                 </div>
+            </aside>
 
-                <!-- Form Container for all Tool Views -->
-                <div class="tool-views-container">
-                    
-                    <!-- TAB 1: Quick Download (Option 2) -->
-                    <div class="tool-view active" id="tab-quick-download">
+            <!-- Main Content Grid: Hero Stage + Focused Inspector -->
+            <main class="dashboard-grid studio-grid">
+                <!-- Tool Inspector Panel (Right Column on Desktop) -->
+                <section class="panel control-panel studio-inspector">
+                    <div class="panel-header">
+                        <div class="header-title-group">
+                            <i class="fa-solid fa-scissors header-icon" id="tool-header-icon"></i>
+                            <h2 id="tab-title">VOD Clip Studio</h2>
+                        </div>
+                        <span class="badge option-badge" id="option-number-badge">VOD Studio</span>
+                    </div>
+
+                    <!-- Unified VOD Clipper Mode Switcher (Single Clip vs Batch Queue) -->
+                    <div class="vod-mode-switcher" id="vod-mode-switcher">
+                        <button type="button" class="vod-mode-btn active" data-vod-mode="tab-section-clipper" onclick="activateTab('tab-section-clipper')">
+                            <i class="fa-solid fa-scissors"></i>
+                            <span>Single Clip</span>
+                        </button>
+                        <button type="button" class="vod-mode-btn" data-vod-mode="tab-multi-section" onclick="activateTab('tab-multi-section')">
+                            <i class="fa-solid fa-layer-group"></i>
+                            <span>Batch Queue</span>
+                            <span class="vod-mode-count hidden" id="vod-batch-count-badge">0</span>
+                        </button>
+                    </div>
+
+                    <!-- Mobile Tool Selector (Visible on small mobile screens) -->
+                    <div class="mobile-tool-select-wrapper">
+                        <label for="mobile-tool-dropdown"><i class="fa-solid fa-toolbox"></i> Select Studio Tool:</label>
+                        <div class="select-wrapper">
+                            <select id="mobile-tool-dropdown">
+                                <option value="tab-section-clipper" selected>✂️ VOD Clipper — Single Clip</option>
+                                <option value="tab-multi-section">📋 VOD Clipper — Batch Queue</option>
+                                <option value="tab-quick-download">⚡ Quick 4K Video Downloader</option>
+                                <option value="tab-shorts-harvest">▶️ YouTube Shorts Harvester</option>
+                                <option value="tab-silence-cutter">🪄 Audio Silence Cutter</option>
+                                <option value="tab-file-converter">🎥 Media MP4 Converter</option>
+                                <option value="tab-yt-tags">🏷️ Tags & AI Transcript</option>
+                                <option value="tab-yt-thumbnail">🖼️ Frame & Thumbnail Grabber</option>
+                                <option value="tab-hdd-mirror">💽 HDD Directory Backup</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <!-- Form Container for all Tool Views -->
+                    <div class="tool-views-container">
+                        
+                        <!-- TAB 1: Quick Download -->
+                        <div class="tool-view" id="tab-quick-download">
                         <p class="tool-description">Download highest quality video + audio from YouTube, TikTok, Twitch, or Kick with automatic MP4 merging.</p>
                         
                         <div class="form-group">
@@ -179,8 +225,8 @@
                         </div>
                     </div>
 
-                    <!-- TAB 2: Section Clipper (Option 3 & 4) -->
-                    <div class="tool-view" id="tab-section-clipper">
+                    <!-- TAB 2: VOD Clipper — Single Clip -->
+                    <div class="tool-view active" id="tab-section-clipper">
                         <p class="tool-description">Cut and download a specific segment from a Kick VOD or YouTube video with high precision timestamping.</p>
 
                         <!-- Channel VOD Browser: type a Twitch/Kick username to pick a VOD/highlight -->
@@ -281,22 +327,49 @@
 
                         <!-- Live Clip Duration Summary Indicator -->
                         <div class="section-duration-card" id="section-duration-card">
-                            <div class="duration-left">
-                                <i class="fa-solid fa-stopwatch duration-icon"></i>
-                                <span class="duration-title">Total Duration:</span>
-                                <strong class="duration-value" id="section-duration-text">00:01:00 (1m 00s)</strong>
+                            <div class="section-duration-top">
+                                <div class="duration-left">
+                                    <i class="fa-solid fa-stopwatch duration-icon"></i>
+                                    <span class="duration-title">Duration:</span>
+                                    <strong class="duration-value" id="section-duration-text">00:01:00 (1m 0s)</strong>
+                                    <span class="duration-est-size" id="section-est-size" title="Approximate output file size">~45 MB</span>
+                                </div>
+                                <span class="duration-range-preview" id="section-range-preview">00:00:00 → 00:01:00</span>
                             </div>
-                            <span class="duration-range-preview" id="section-range-preview">00:00:00 → 00:01:00</span>
+                            <div class="section-mini-range-track" id="section-mini-range-track" title="Clip position within total VOD duration">
+                                <div class="section-mini-range-fill" id="section-mini-range-fill" style="left: 0%; width: 100%;"></div>
+                                <div class="section-mini-playhead" id="section-mini-playhead" style="left: 0%;"></div>
+                            </div>
+                            <div class="section-encode-advisory hidden" id="section-encode-advisory">
+                                <i class="fa-solid fa-triangle-exclamation"></i>
+                                <span id="section-encode-advisory-text"></span>
+                            </div>
+                        </div>
+
+                        <!-- Quick Clip Length Presets + Multi-Clip Queue -->
+                        <div class="section-presets-row">
+                            <span class="presets-label"><i class="fa-solid fa-bolt"></i> Length:</span>
+                            <button type="button" class="clip-preset-pill" onclick="applySectionDurationPreset(15)" title="Set End Time to Start + 15 seconds">+15s</button>
+                            <button type="button" class="clip-preset-pill" onclick="applySectionDurationPreset(30)" title="Set End Time to Start + 30 seconds">+30s</button>
+                            <button type="button" class="clip-preset-pill" onclick="applySectionDurationPreset(60)" title="Set End Time to Start + 1 minute">+1m</button>
+                            <button type="button" class="clip-preset-pill" onclick="applySectionDurationPreset(120)" title="Set End Time to Start + 2 minutes">+2m</button>
+                            <button type="button" class="clip-preset-pill" onclick="applySectionDurationPreset(300)" title="Set End Time to Start + 5 minutes">+5m</button>
+                            <button type="button" class="clip-preset-pill queue-pill" onclick="queueCurrentSectionToMulti()" title="Save this Start → End range to Multi-Section batch list & pin marker on timeline">
+                                <i class="fa-solid fa-bookmark"></i> + Queue
+                            </button>
                         </div>
 
                         <div class="form-row timestamp-quick-actions">
-                            <button type="button" class="btn btn-secondary btn-sm flex-1" onclick="markCurrentTimestamp('start')" title="Set Start Time from current video player position">
+                            <button type="button" class="btn btn-secondary btn-sm flex-1" onclick="markCurrentTimestamp('start')" title="Set Start Time from current video player position (Shortcut: I)">
                                 <i class="fa-solid fa-play" style="color: #22c55e;"></i> Set Start
                             </button>
-                            <button type="button" class="btn btn-secondary btn-sm flex-1" id="btn-preview-clip-loop" onclick="toggleClipPreviewLoop()" title="Play and loop your Start → End clip inside the video player">
-                                <i class="fa-solid fa-repeat" style="color: #06b6d4;"></i> Preview Clip
+                            <button type="button" class="btn btn-secondary btn-sm flex-1" id="btn-preview-clip-loop" onclick="toggleClipPreviewLoop()" title="Play and loop your Start → End clip inside the video player (Shortcut: P)">
+                                <i class="fa-solid fa-repeat" style="color: #06b6d4;"></i> Preview
                             </button>
-                            <button type="button" class="btn btn-secondary btn-sm flex-1" onclick="markCurrentTimestamp('end')" title="Set End Time from current video player position">
+                            <button type="button" class="btn btn-secondary btn-sm flex-1" id="btn-audition-end" onclick="auditionClipEnd()" title="Jump to 3 seconds before End Time and auto-pause right at the cut point (Shortcut: ])">
+                                <i class="fa-solid fa-forward-step" style="color: #f59e0b;"></i> Test End
+                            </button>
+                            <button type="button" class="btn btn-secondary btn-sm flex-1" onclick="markCurrentTimestamp('end')" title="Set End Time from current video player position (Shortcut: O)">
                                 <i class="fa-solid fa-stop" style="color: #ef4444;"></i> Set End
                             </button>
                         </div>
@@ -375,19 +448,38 @@
                         <!-- Active Ranges List -->
                         <div class="ranges-list-container">
                             <div class="ranges-header">
-                                <span>Configured Time Ranges</span>
+                                <span>Queued VOD Ranges</span>
                                 <button type="button" class="btn-text-danger" id="btn-clear-ranges">Clear All</button>
                             </div>
-                            <ul class="ranges-list" id="ranges-list-ul">
-                                <li class="range-item" data-range="00:00:30-00:01:45">
-                                    <span><i class="fa-regular fa-bookmark"></i> 00:00:30-00:01:45</span>
-                                    <button type="button" class="btn-remove-range" onclick="removeRangeItem(this)"><i class="fa-solid fa-xmark"></i></button>
-                                </li>
-                                <li class="range-item" data-range="00:05:10-00:06:00">
-                                    <span><i class="fa-regular fa-bookmark"></i> 00:05:10-00:06:00</span>
-                                    <button type="button" class="btn-remove-range" onclick="removeRangeItem(this)"><i class="fa-solid fa-xmark"></i></button>
-                                </li>
-                            </ul>
+                            <ul class="ranges-list" id="ranges-list-ul"></ul>
+                            <div class="ranges-empty-hint" id="ranges-empty-hint">
+                                <i class="fa-regular fa-bookmark"></i>
+                                <span>No sections queued yet. Use <strong>+ Queue</strong> in Single Clip or click <strong>From Player</strong> above to pin clips onto the timeline.</span>
+                            </div>
+                        </div>
+
+                        <div class="form-row margin-top-sm">
+                            <div class="form-group flex-1">
+                                <label for="multi-format-preset"><i class="fa-solid fa-display"></i> Quality Preset</label>
+                                <div class="select-wrapper">
+                                    <select id="multi-format-preset">
+                                        <option value="auto" selected>🔥 Auto Best MP4</option>
+                                        <option value="compat">🎬 Universal H.264 MP4</option>
+                                        <option value="1080p">1080p Full HD</option>
+                                        <option value="720p">720p HD</option>
+                                        <option value="480p">480p Compact</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="form-group flex-1">
+                                <label for="multi-cut-mode"><i class="fa-solid fa-scissors"></i> Cut Mode</label>
+                                <div class="select-wrapper">
+                                    <select id="multi-cut-mode">
+                                        <option value="fast" selected>⚡ Fast Stream Copy</option>
+                                        <option value="exact">🎯 Exact Frame Cut</option>
+                                    </select>
+                                </div>
+                            </div>
                         </div>
 
                         <div class="form-group margin-top-sm">
@@ -783,22 +875,53 @@
 
                 </div>
 
-                <!-- Action Button Controls -->
-                <div class="button-group-vertical">
+                <!-- Sticky Action Button Footer -->
+                <div class="button-group-vertical inspector-footer">
                     <div class="button-group">
                         <button type="button" id="action-btn" class="btn btn-primary flex-1">
                             <i class="fa-solid fa-bolt"></i>
-                            <span>Execute Operation</span>
+                            <span>Cut &amp; Download Clip</span>
                         </button>
-                        <button type="button" id="copy-cmd-btn" class="btn btn-secondary" title="View & Copy CLI Command">
+                        <button type="button" id="copy-cmd-btn" class="btn btn-secondary" title="Inspect & Copy CLI Command">
                             <i class="fa-solid fa-terminal"></i>
                         </button>
                     </div>
                 </div>
             </section>
 
-            <!-- Middle Column: Standalone Video Player & Terminal Output -->
-            <div class="middle-column-group">
+            <!-- Hero Center Stage: Media Stage, Visual Timeline, Progress/Exports, Results & Collapsible Console -->
+            <div class="middle-column-group studio-stage">
+
+                <!-- Studio Hero Empty Media Stage (Visible when no video is loaded yet — replaces giant blank terminal!) -->
+                <section class="panel media-stage-empty" id="media-stage-empty">
+                    <div class="stage-empty-glow"></div>
+                    <div class="stage-empty-content">
+                        <div class="stage-empty-icon">
+                            <i class="fa-solid fa-film"></i>
+                        </div>
+                        <h3>Interactive VOD Player &amp; Marker Stage</h3>
+                        <p>Paste any YouTube, Twitch, or Kick link below — or search a Twitch / Kick streamer in the right inspector — to load the live video player with draggable <strong>IN</strong> &amp; <strong>OUT</strong> markers.</p>
+
+                        <div class="stage-quick-paste-bar">
+                            <div class="input-wrapper flex-1">
+                                <input type="url" id="stage-quick-url" placeholder="Paste YouTube, Twitch VOD/Clip, or Kick VOD/Clip link and press Enter..." autocomplete="off">
+                                <button type="button" class="btn-paste" onclick="pasteIntoStageQuickUrl()" title="Paste from clipboard">
+                                    <i class="fa-regular fa-clipboard"></i>
+                                </button>
+                            </div>
+                            <button type="button" class="btn btn-primary btn-sm stage-load-btn" onclick="loadStageQuickUrl()">
+                                <i class="fa-solid fa-play"></i> Load Stage
+                            </button>
+                        </div>
+
+                        <div class="stage-feature-chips">
+                            <span class="stage-chip"><i class="fa-solid fa-scissors" style="color:#22c55e;"></i> Draggable IN / OUT Flags</span>
+                            <span class="stage-chip"><i class="fa-solid fa-magnifying-glass-plus" style="color:#06b6d4;"></i> Multi-Hour VOD Zoom</span>
+                            <span class="stage-chip"><i class="fa-solid fa-table-columns" style="color:#a78bfa;"></i> Exact Start / End Frame Check</span>
+                            <span class="stage-chip" id="stage-gpu-chip"><i class="fa-solid fa-microchip" style="color:#f59e0b;"></i> Hardware GPU Ready</span>
+                        </div>
+                    </div>
+                </section>
                 
                 <!-- Embedded Standalone Media Video Player Panel -->
                 <section class="panel media-player-panel hidden" id="media-player-card">
@@ -820,6 +943,96 @@
                         <iframe id="twitch-player-iframe" src="" height="280" width="100%" frameborder="0" scrolling="no" allowfullscreen="true"></iframe>
                     </div>
 
+                    <!-- Interactive Visual VOD Clip Timeline with Start (IN) & End (OUT) Markers -->
+                    <div class="clip-timeline-panel" id="clip-timeline-panel">
+                        <div class="clip-timeline-header">
+                            <div class="clip-timeline-badges">
+                                <button type="button" class="tl-marker-badge tl-in-badge" id="tl-in-badge" onclick="jumpToClipMarker('start')" title="Click to jump player to Start (IN) marker (Shortcut: [)">
+                                    <span class="tl-dot in"></span>
+                                    <span class="tl-tag">IN</span>
+                                    <strong id="tl-in-time">00:00:00</strong>
+                                </button>
+                                <span class="tl-arrow"><i class="fa-solid fa-arrow-right"></i></span>
+                                <button type="button" class="tl-marker-badge tl-out-badge" id="tl-out-badge" onclick="auditionClipEnd()" title="Click to audition final 3s up to End (OUT) marker (Shortcut: ])">
+                                    <span class="tl-dot out"></span>
+                                    <span class="tl-tag">OUT</span>
+                                    <strong id="tl-out-time">00:01:00</strong>
+                                </button>
+                                <span class="tl-duration-pill" id="tl-duration-pill" title="Selected clip length">01:00</span>
+                                <span class="tl-total-pill" id="tl-total-pill" title="Total video/VOD length">VOD --:--:--</span>
+                            </div>
+                            <div class="clip-timeline-zoom-group" id="clip-timeline-zoom-group" title="Zoom timeline for pinpoint precision on multi-hour VODs (or scroll mouse wheel on track)">
+                                <span class="tl-zoom-label"><i class="fa-solid fa-magnifying-glass-plus"></i></span>
+                                <button type="button" class="tl-zoom-btn active" data-zoom="full" onclick="setClipTimelineZoom('full')">Full</button>
+                                <button type="button" class="tl-zoom-btn" data-zoom="1800" onclick="setClipTimelineZoom(1800)">30m</button>
+                                <button type="button" class="tl-zoom-btn" data-zoom="300" onclick="setClipTimelineZoom(300)">5m</button>
+                                <button type="button" class="tl-zoom-btn" data-zoom="60" onclick="setClipTimelineZoom(60)">1m</button>
+                                <button type="button" class="tl-zoom-btn fit-btn" data-zoom="fit" onclick="setClipTimelineZoom('fit')" title="Zoom snugly around your Start → End clip">Fit</button>
+                            </div>
+                        </div>
+
+                        <!-- Main Interactive Scrubber Track -->
+                        <div class="clip-timeline-stage" id="clip-timeline-stage">
+                            <div class="clip-timeline-ticks" id="clip-timeline-ticks"></div>
+                            <div class="clip-timeline-track" id="clip-timeline-track" role="slider" aria-label="VOD Clip Timeline">
+                                <div class="clip-timeline-rail">
+                                    <div class="clip-timeline-buffered" id="clip-timeline-buffered"></div>
+                                    <div class="clip-timeline-bookmarks" id="clip-timeline-bookmarks"></div>
+                                    <div class="clip-timeline-selection" id="clip-timeline-selection" title="Drag to move the entire clip window without changing its length">
+                                        <span class="tl-selection-label" id="tl-selection-label">01:00</span>
+                                    </div>
+                                </div>
+                                <div class="clip-timeline-hover" id="clip-timeline-hover"></div>
+                                <div class="clip-timeline-tooltip" id="clip-timeline-tooltip">00:00:00</div>
+                                <div class="clip-timeline-playhead" id="clip-timeline-playhead" title="Current player position">
+                                    <div class="tl-playhead-knob"></div>
+                                </div>
+                                <div class="clip-handle clip-handle-start" id="clip-handle-start" data-handle="start" title="Drag to adjust Start (IN) marker">
+                                    <div class="clip-handle-flag">IN</div>
+                                    <div class="clip-handle-pin"></div>
+                                </div>
+                                <div class="clip-handle clip-handle-end" id="clip-handle-end" data-handle="end" title="Drag to adjust End (OUT) marker">
+                                    <div class="clip-handle-flag">OUT</div>
+                                    <div class="clip-handle-pin"></div>
+                                </div>
+                            </div>
+
+                            <!-- Overview Minimap (visible when zoomed in on a long VOD) -->
+                            <div class="clip-timeline-minimap hidden" id="clip-timeline-minimap" title="Full VOD overview — click or drag to pan zoomed window">
+                                <div class="tl-minimap-selection" id="tl-minimap-selection"></div>
+                                <div class="tl-minimap-playhead" id="tl-minimap-playhead"></div>
+                                <div class="tl-minimap-viewport" id="tl-minimap-viewport"></div>
+                            </div>
+                        </div>
+
+                        <!-- NLE Quick Controls, Playback Speed & Keyboard Shortcut Strip -->
+                        <div class="clip-timeline-controls-row">
+                            <div class="tl-nle-actions">
+                                <button type="button" class="tl-ctrl-btn in-btn" onclick="markActiveTimelinePoint('start')" title="Mark current video time as Start (Key: I)">
+                                    <i class="fa-solid fa-right-to-bracket"></i><span>Mark In</span><kbd>I</kbd>
+                                </button>
+                                <button type="button" class="tl-ctrl-btn out-btn" onclick="markActiveTimelinePoint('end')" title="Mark current video time as End (Key: O)">
+                                    <i class="fa-solid fa-flag-checkered"></i><span>Mark Out</span><kbd>O</kbd>
+                                </button>
+                                <button type="button" class="tl-ctrl-btn" onclick="stepActivePlayer(-5)" title="Jump back 5 seconds (Key: ←)">-5s</button>
+                                <button type="button" class="tl-ctrl-btn" onclick="stepActivePlayer(-1)" title="Step back 1 second (Key: Shift+←)">-1s</button>
+                                <button type="button" class="tl-ctrl-btn" onclick="stepActivePlayer(1)" title="Step forward 1 second (Key: Shift+→)">+1s</button>
+                                <button type="button" class="tl-ctrl-btn" onclick="stepActivePlayer(5)" title="Jump forward 5 seconds (Key: →)">+5s</button>
+                            </div>
+                            <div class="tl-nle-right">
+                                <div class="tl-speed-group" id="tl-speed-group" title="Adjust playback speed to skim long VODs faster or fine-tune cuts">
+                                    <button type="button" class="tl-speed-btn" data-rate="0.5" onclick="setActivePlayerSpeed(0.5)">0.5x</button>
+                                    <button type="button" class="tl-speed-btn active" data-rate="1" onclick="setActivePlayerSpeed(1)">1x</button>
+                                    <button type="button" class="tl-speed-btn" data-rate="1.5" onclick="setActivePlayerSpeed(1.5)">1.5x</button>
+                                    <button type="button" class="tl-speed-btn" data-rate="2" onclick="setActivePlayerSpeed(2)">2x</button>
+                                </div>
+                                <span class="tl-shortcuts-hint" title="Keyboard shortcuts active when not typing in a text box: I = Set Start, O = Set End, Space = Play/Pause, ←/→ = ±5s, Shift+←/→ = ±1s, P = Preview Loop, [ = Jump to Start, ] = Test End">
+                                    <i class="fa-regular fa-keyboard"></i> Shortcuts
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+
                     <!-- Interactive Player Timestamp & Thumbnail Action Bar -->
                     <div class="player-action-toolbar" id="player-action-toolbar">
                         <div class="player-time-indicator">
@@ -827,22 +1040,64 @@
                             <span class="player-time-label">Position:</span>
                             <span class="player-time-badge" id="player-live-time-display">00:00:00</span>
                             <div class="player-autosync-group" id="player-autosync-group" title="Choose whether browsing/scrubbing the video updates Start Time or End Time">
-                                <button type="button" class="player-sync-pill sync-start active" data-sync="start" onclick="setPlayerBrowseSyncMode('start')" title="Browsing/scrubbing updates Start Time">
+                                <button type="button" class="player-sync-pill sync-start" data-sync="start" onclick="setPlayerBrowseSyncMode('start')" title="Browsing/scrubbing updates Start Time">
                                     <i class="fa-solid fa-play"></i> Auto Start
                                 </button>
                                 <button type="button" class="player-sync-pill sync-end" data-sync="end" onclick="setPlayerBrowseSyncMode('end')" title="Browsing/scrubbing updates End Time">
                                     <i class="fa-solid fa-stop"></i> Auto End
                                 </button>
-                                <button type="button" class="player-sync-pill sync-off" data-sync="off" onclick="setPlayerBrowseSyncMode('off')" title="Pause automatic time syncing while browsing">
-                                    Off
+                                <button type="button" class="player-sync-pill sync-off active" data-sync="off" onclick="setPlayerBrowseSyncMode('off')" title="Manual marker mode (recommended with visual timeline)">
+                                    Manual
                                 </button>
                             </div>
                         </div>
                         <div class="player-toolbar-buttons">
+                            <button type="button" class="btn btn-secondary btn-sm" id="btn-compare-endpoints" onclick="inspectClipEndpointFrames()" title="Extract and compare the exact Start (IN) and End (OUT) frames side-by-side">
+                                <i class="fa-solid fa-table-columns"></i>
+                                <span>Start / End Frames</span>
+                            </button>
                             <button type="button" class="btn btn-primary btn-sm btn-capture-thumb" id="btn-player-capture-thumb" onclick="captureThumbnailFromPlayer()" title="Grab frame at current player position (or Default Cover at 00:00:00)">
                                 <i class="fa-solid fa-camera"></i>
                                 <span>Grab Current Frame</span>
                             </button>
+                        </div>
+                    </div>
+
+                    <!-- Side-by-Side Start & End Frame Comparison Card -->
+                    <div class="endpoint-frames-card hidden" id="endpoint-frames-card">
+                        <div class="captured-thumb-header">
+                            <div class="captured-thumb-title">
+                                <i class="fa-solid fa-table-columns text-purple"></i>
+                                <span>Cut Boundary Inspector (Exact Start vs End Frame)</span>
+                            </div>
+                            <div style="display:flex;align-items:center;gap:6px;">
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="inspectClipEndpointFrames()" title="Refresh Start & End frames">
+                                    <i class="fa-solid fa-rotate"></i> Refresh
+                                </button>
+                                <button type="button" class="btn-icon" onclick="document.getElementById('endpoint-frames-card')?.classList.add('hidden')" title="Close">
+                                    <i class="fa-solid fa-xmark"></i>
+                                </button>
+                            </div>
+                        </div>
+                        <div class="endpoint-frames-grid">
+                            <div class="endpoint-frame-slot">
+                                <div class="endpoint-frame-label in-label">
+                                    <span><span class="tl-dot in"></span> START (IN)</span>
+                                    <strong id="endpoint-start-time">00:00:00</strong>
+                                </div>
+                                <div class="endpoint-frame-img-wrap" id="endpoint-start-wrap">
+                                    <div class="endpoint-frame-placeholder">Loading frame...</div>
+                                </div>
+                            </div>
+                            <div class="endpoint-frame-slot">
+                                <div class="endpoint-frame-label out-label">
+                                    <span><span class="tl-dot out"></span> END (OUT)</span>
+                                    <strong id="endpoint-end-time">00:01:00</strong>
+                                </div>
+                                <div class="endpoint-frame-img-wrap" id="endpoint-end-wrap">
+                                    <div class="endpoint-frame-placeholder">Loading frame...</div>
+                                </div>
+                            </div>
                         </div>
                     </div>
 
@@ -878,122 +1133,34 @@
                     </div>
                 </section>
 
-                <!-- Standalone Terminal Output Panel -->
-                <section class="panel console-panel">
-                    <div class="panel-header">
-                        <div class="header-title-group">
-                            <i class="fa-solid fa-terminal header-icon"></i>
-                            <h2>CLI Output & Live Stream</h2>
+                <!-- Promoted Active Export Progress Card (Always visible even when Studio Console is collapsed) -->
+                <div class="progress-card hidden" id="download-progress-card">
+                    <div class="progress-header">
+                        <div class="progress-title-group">
+                            <i class="fa-solid fa-cloud-arrow-down progress-icon spinning"></i>
+                            <span id="progress-status-title">Downloading Media...</span>
                         </div>
-                        <div class="console-actions">
-                            <button id="btn-toggle-cli-collapse" class="btn-icon" onclick="toggleCliCollapse()" title="Expand / Collapse CLI Output">
-                                <i class="fa-solid fa-chevron-down" id="cli-collapse-icon"></i>
-                            </button>
-                            <button id="copy-log-btn" class="btn-icon" title="Copy Log to Clipboard">
-                                <i class="fa-regular fa-copy"></i>
-                            </button>
-                            <button id="clear-console-btn" class="btn-icon" title="Clear Console Log">
-                                <i class="fa-solid fa-trash-can"></i>
-                            </button>
-                        </div>
-                    </div>
-
-                    <!-- Extracted Tags & AI Transcript Results Display (Positioned Top of CLI Output) -->
-                    <div class="extracted-results-card hidden" id="extracted-results-card">
-                        <div class="results-header">
-                            <div class="results-title-group">
-                                <i class="fa-solid fa-tags results-icon" id="results-card-icon"></i>
-                                <span id="results-card-title">Extracted Video Tags & Metadata</span>
-                            </div>
-                            <div class="results-header-actions">
-                                <button type="button" class="btn btn-secondary btn-sm" onclick="downloadExtractedMetaFile()" title="Save Results as .txt">
-                                    <i class="fa-solid fa-download"></i> Save .txt
-                                </button>
-                                <button type="button" class="btn btn-secondary btn-sm" onclick="copyExtractedCategory('all')" title="Copy All Metadata">
-                                    <i class="fa-regular fa-copy"></i> Copy All
-                                </button>
-                                <button type="button" class="btn-icon" onclick="closeExtractedResults()" title="Close Results">
-                                    <i class="fa-solid fa-xmark"></i>
-                                </button>
-                            </div>
-                        </div>
-
-                        <div class="channel-profile-banner hidden" id="results-channel-profile"></div>
-
-                        <div class="results-meta-pills hidden" id="results-meta-pills"></div>
-
-                        <!-- Channel Tags Block -->
-                        <div class="results-section-block" id="results-channel-tags-block">
-                            <div class="section-sub-header">
-                                <span id="results-channel-tags-title"><i class="fa-solid fa-layer-group"></i> Channel Tags & Categories</span>
-                                <button type="button" class="btn-icon" onclick="copyExtractedCategory('channel-tags')" title="Copy Channel Tags">
-                                    <i class="fa-regular fa-copy"></i>
-                                </button>
-                            </div>
-                            <div class="channel-tags-note hidden" id="results-channel-tags-note"></div>
-                            <div class="tags-cloud-large" id="results-channel-tags-cloud"></div>
-                        </div>
-
-                        <!-- Video Tags Block -->
-                        <div class="results-section-block" id="results-video-tags-block">
-                            <div class="section-sub-header">
-                                <span id="results-video-tags-title"><i class="fa-solid fa-tag"></i> Video Tags</span>
-                                <button type="button" class="btn-icon" onclick="copyExtractedCategory('video-tags')" title="Copy Video Tags">
-                                    <i class="fa-regular fa-copy"></i>
-                                </button>
-                            </div>
-                            <div class="tags-cloud-large" id="results-video-tags-cloud"></div>
-                        </div>
-
-                        <!-- Description & Transcript Output Block -->
-                        <div class="results-section-block">
-                            <div class="results-notice-banner hidden" id="results-notice-banner"></div>
-                            <div class="section-sub-header">
-                                <span id="results-body-header-title"><i class="fa-solid fa-align-left"></i> Video Description</span>
-                                <button type="button" class="btn-icon" onclick="copyExtractedCategory('description')" title="Copy Description or Transcript">
-                                    <i class="fa-regular fa-copy"></i>
-                                </button>
-                            </div>
-                            <div class="transcript-speakers-bar hidden" id="transcript-speakers-bar"></div>
-                            <div class="transcript-search-row hidden" id="transcript-search-row">
-                                <i class="fa-solid fa-magnifying-glass text-muted" style="font-size: 11px;"></i>
-                                <input type="text" id="transcript-search-input" placeholder="Search spoken keywords (click any timestamp to jump)...">
-                                <span class="transcript-search-count" id="transcript-search-count"></span>
-                            </div>
-                            <div class="results-text-box" id="results-text-box"></div>
-                        </div>
-
-                        <!-- Latest Channel Uploads Block (Channel Lookup Mode) -->
-                        <div class="results-section-block hidden" id="results-recent-videos-block">
-                            <div class="section-sub-header">
-                                <span id="results-recent-videos-title"><i class="fa-brands fa-youtube"></i> Latest Channel Uploads</span>
-                            </div>
-                            <div class="channel-recent-videos-list" id="results-recent-videos-list"></div>
-                        </div>
-                    </div>
-
-                    <!-- Animated Download Progress Card (Positioned Top of CLI Output) -->
-                    <div class="progress-card hidden" id="download-progress-card">
-                        <div class="progress-header">
-                            <div class="progress-title-group">
-                                <i class="fa-solid fa-cloud-arrow-down progress-icon spinning"></i>
-                                <span id="progress-status-title">Downloading Media...</span>
-                            </div>
+                        <div class="progress-header-right">
                             <span class="progress-percent" id="progress-percent-val">0%</span>
-                        </div>
-                        
-                        <div class="progress-bar-track">
-                            <div class="progress-bar-fill" id="progress-bar-fill" style="width: 0%;"></div>
-                        </div>
-
-                        <div class="progress-footer">
-                            <span id="progress-speed-text"><i class="fa-solid fa-gauge-high"></i> Speed: --</span>
-                            <span id="progress-eta-text"><i class="fa-regular fa-clock"></i> ETA: --</span>
+                            <button type="button" class="btn-cancel-download hidden" id="btn-cancel-download" onclick="cancelActiveDownload()" title="Cancel active download and clean up temporary files">
+                                <i class="fa-solid fa-stop"></i> Cancel
+                            </button>
                         </div>
                     </div>
+                    
+                    <div class="progress-bar-track">
+                        <div class="progress-bar-fill" id="progress-bar-fill" style="width: 0%;"></div>
+                    </div>
 
-                    <!-- Direct Download Ready Bar (ensures 1-tap saving on iPhone/iPad Safari & mobile browsers) -->
-                    <div class="download-ready-bar hidden" id="download-ready-bar">
+                    <div class="progress-footer">
+                        <span id="progress-speed-text"><i class="fa-solid fa-gauge-high"></i> Speed: --</span>
+                        <span id="progress-eta-text"><i class="fa-regular fa-clock"></i> ETA: --</span>
+                    </div>
+                </div>
+
+                <!-- Promoted Direct Download Ready Bar (Single & Multi-Section Batch Save Links) -->
+                <div class="download-ready-bar hidden" id="download-ready-bar">
+                    <div class="download-ready-row">
                         <div class="download-ready-info">
                             <i class="fa-solid fa-circle-check" style="color: #22c55e;"></i>
                             <span id="download-ready-name">Ready to save</span>
@@ -1007,34 +1174,89 @@
                             </button>
                         </div>
                     </div>
+                    <div class="download-ready-multi-list hidden" id="download-ready-multi-list"></div>
+                </div>
 
-                    <!-- Terminal Display -->
-                    <div class="console-body" id="console-output">
-                        <div class="log-line system">[System] Clip Vault Utility Studio initialized.</div>
-                        <div class="log-line info">[Info] Select a tool from the top navigation bar to begin.</div>
-                        <div class="log-line success">[Ready] Standing by for media links or local command execution...</div>
-                    </div>
-
-                    <!-- Command Line Quick Bar -->
-                    <div class="cli-command-box">
-                        <div class="cli-label">
-                            <i class="fa-solid fa-code"></i> Generated CLI Command:
+                <!-- Promoted Extracted Tags & AI Transcript Results Display (Full Hero Width) -->
+                <div class="extracted-results-card hidden" id="extracted-results-card">
+                    <div class="results-header">
+                        <div class="results-title-group">
+                            <i class="fa-solid fa-tags results-icon" id="results-card-icon"></i>
+                            <span id="results-card-title">Extracted Video Tags &amp; Metadata</span>
                         </div>
-                        <div class="cli-code-wrapper">
-                            <code id="generated-cli-code">yt-dlp -f "bestvideo+bestaudio/best" --merge-output-format mp4 ...</code>
-                            <button class="btn-icon-copy" title="Copy CLI Command" onclick="copyCliCommand()">
-                                <i class="fa-regular fa-copy"></i>
+                        <div class="results-header-actions">
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="downloadExtractedMetaFile()" title="Save Results as .txt">
+                                <i class="fa-solid fa-download"></i> Save .txt
+                            </button>
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="copyExtractedCategory('all')" title="Copy All Metadata">
+                                <i class="fa-regular fa-copy"></i> Copy All
+                            </button>
+                            <button type="button" class="btn-icon" onclick="closeExtractedResults()" title="Close Results">
+                                <i class="fa-solid fa-xmark"></i>
                             </button>
                         </div>
                     </div>
-                </section>
 
-                <!-- Streamer Media Vault Panel (Positioned below CLI Output & Live Stream) -->
+                    <div class="channel-profile-banner hidden" id="results-channel-profile"></div>
+
+                    <div class="results-meta-pills hidden" id="results-meta-pills"></div>
+
+                    <!-- Channel Tags Block -->
+                    <div class="results-section-block" id="results-channel-tags-block">
+                        <div class="section-sub-header">
+                            <span id="results-channel-tags-title"><i class="fa-solid fa-layer-group"></i> Channel Tags &amp; Categories</span>
+                            <button type="button" class="btn-icon" onclick="copyExtractedCategory('channel-tags')" title="Copy Channel Tags">
+                                <i class="fa-regular fa-copy"></i>
+                            </button>
+                        </div>
+                        <div class="channel-tags-note hidden" id="results-channel-tags-note"></div>
+                        <div class="tags-cloud-large" id="results-channel-tags-cloud"></div>
+                    </div>
+
+                    <!-- Video Tags Block -->
+                    <div class="results-section-block" id="results-video-tags-block">
+                        <div class="section-sub-header">
+                            <span id="results-video-tags-title"><i class="fa-solid fa-tag"></i> Video Tags</span>
+                            <button type="button" class="btn-icon" onclick="copyExtractedCategory('video-tags')" title="Copy Video Tags">
+                                <i class="fa-regular fa-copy"></i>
+                            </button>
+                        </div>
+                        <div class="tags-cloud-large" id="results-video-tags-cloud"></div>
+                    </div>
+
+                    <!-- Description & Transcript Output Block -->
+                    <div class="results-section-block">
+                        <div class="results-notice-banner hidden" id="results-notice-banner"></div>
+                        <div class="section-sub-header">
+                            <span id="results-body-header-title"><i class="fa-solid fa-align-left"></i> Video Description</span>
+                            <button type="button" class="btn-icon" onclick="copyExtractedCategory('description')" title="Copy Description or Transcript">
+                                <i class="fa-regular fa-copy"></i>
+                            </button>
+                        </div>
+                        <div class="transcript-speakers-bar hidden" id="transcript-speakers-bar"></div>
+                        <div class="transcript-search-row hidden" id="transcript-search-row">
+                            <i class="fa-solid fa-magnifying-glass text-muted" style="font-size: 11px;"></i>
+                            <input type="text" id="transcript-search-input" placeholder="Search spoken keywords (click any timestamp to jump)...">
+                            <span class="transcript-search-count" id="transcript-search-count"></span>
+                        </div>
+                        <div class="results-text-box" id="results-text-box"></div>
+                    </div>
+
+                    <!-- Latest Channel Uploads Block (Channel Lookup Mode) -->
+                    <div class="results-section-block hidden" id="results-recent-videos-block">
+                        <div class="section-sub-header">
+                            <span id="results-recent-videos-title"><i class="fa-brands fa-youtube"></i> Latest Channel Uploads</span>
+                        </div>
+                        <div class="channel-recent-videos-list" id="results-recent-videos-list"></div>
+                    </div>
+                </div>
+
+                <!-- Streamer Media Vault Panel (Wide Hero Grid) -->
                 <section class="panel channel-media-vault-panel hidden" id="channel-media-vault-panel">
                     <div class="panel-header">
                         <div class="header-title-group">
                             <i class="fa-solid fa-photo-film header-icon" id="vault-panel-icon"></i>
-                            <h2 id="channel-vault-title">Streamer Media Vault (VODs & Clips)</h2>
+                            <h2 id="channel-vault-title">Streamer Media Vault (VODs &amp; Clips)</h2>
                         </div>
                         <div class="vault-header-actions">
                             <span class="vault-count-badge" id="vault-count-badge">0 items</span>
@@ -1047,7 +1269,7 @@
                     <div class="channel-vault-body">
                         <div class="vault-hint">
                             <i class="fa-solid fa-circle-play" style="color: #ef4444;"></i>
-                            <span><strong>Live 5s Preview:</strong> Hover over any thumbnail with your mouse to preview. Click any item to load it into the Section Clipper!</span>
+                            <span><strong>Live 5s Preview:</strong> Hover over any thumbnail with your mouse to preview. Click any item to load it into the VOD Clipper!</span>
                         </div>
 
                         <div class="channel-videos-list" id="channel-videos-list"></div>
@@ -1059,8 +1281,55 @@
                         </div>
                     </div>
                 </section>
+
+                <!-- Collapsible Studio Console & CLI Drawer (Collapsed by default so media stage shines!) -->
+                <section class="panel console-panel console-collapsed" id="studio-console-drawer">
+                    <div class="panel-header console-drawer-header" onclick="if(!event.target.closest('button')) toggleCliCollapse()">
+                        <div class="header-title-group console-header-left">
+                            <i class="fa-solid fa-terminal header-icon"></i>
+                            <h2>Studio Console</h2>
+                            <span class="console-error-badge hidden" id="console-error-badge">0 errors</span>
+                            <span class="console-last-preview" id="console-last-line-preview">[Ready] Standing by for media links or local command execution...</span>
+                        </div>
+                        <div class="console-actions">
+                            <button type="button" class="btn-icon" title="Copy Generated CLI Command" onclick="copyCliCommand()">
+                                <i class="fa-solid fa-code"></i>
+                            </button>
+                            <button id="copy-log-btn" class="btn-icon" title="Copy Log to Clipboard">
+                                <i class="fa-regular fa-copy"></i>
+                            </button>
+                            <button id="clear-console-btn" class="btn-icon" title="Clear Console Log">
+                                <i class="fa-solid fa-trash-can"></i>
+                            </button>
+                            <button id="btn-toggle-cli-collapse" class="btn-icon" onclick="toggleCliCollapse()" title="Expand / Collapse Studio Console">
+                                <i class="fa-solid fa-chevron-right" id="cli-collapse-icon"></i>
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Terminal Display (hidden while collapsed) -->
+                    <div class="console-body" id="console-output" style="display: none;">
+                        <div class="log-line system">[System] Ultra Downloader Creator Studio initialized.</div>
+                        <div class="log-line info">[Info] Paste a link or browse a streamer to launch the interactive VOD timeline.</div>
+                        <div class="log-line success">[Ready] Standing by for media links or local command execution...</div>
+                    </div>
+
+                    <!-- Command Line Quick Bar (hidden while collapsed) -->
+                    <div class="cli-command-box" style="display: none;">
+                        <div class="cli-label">
+                            <i class="fa-solid fa-code"></i> Generated CLI Command:
+                        </div>
+                        <div class="cli-code-wrapper">
+                            <code id="generated-cli-code">yt-dlp -f "bestvideo+bestaudio/best" --merge-output-format mp4 ...</code>
+                            <button class="btn-icon-copy" title="Copy CLI Command" onclick="copyCliCommand()">
+                                <i class="fa-regular fa-copy"></i>
+                            </button>
+                        </div>
+                    </div>
+                </section>
             </div>
         </main>
+        </div>
     </div>
 
     <!-- CLI Command Inspector Modal -->
@@ -1149,6 +1418,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-    <script src="app.js?v=5.1"></script>
+    <script src="app.js?v=6.0"></script>
 </body>
 </html>

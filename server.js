@@ -218,6 +218,75 @@ if (!fs.existsSync(DOWNLOADS_DIR)) {
 let cookiesDisabled = false;
 let cookiesRejectedByYouTube = false;
 
+// --- Local GPU Hardware Encoder Auto-Detection (NVENC / AMF / QSV on Windows, CPU x264 fallback on Render/Linux) ---
+const CPU_FALLBACK_ENCODER = {
+    available: false,
+    codec: 'libx264',
+    label: 'CPU (libx264)',
+    shortLabel: 'CPU x264',
+    ffmpegVideoArgs: ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20']
+};
+let detectedGpuEncoder = { ...CPU_FALLBACK_ENCODER };
+let gpuDetectionPromise = null;
+
+const GPU_ENCODER_CANDIDATES = [
+    {
+        codec: 'h264_nvenc',
+        label: 'NVIDIA NVENC',
+        shortLabel: 'NVENC GPU',
+        ffmpegVideoArgs: ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '20', '-rc', 'vbr', '-b:v', '0']
+    },
+    {
+        codec: 'h264_amf',
+        label: 'AMD AMF',
+        shortLabel: 'AMD GPU',
+        ffmpegVideoArgs: ['-c:v', 'h264_amf', '-quality', 'balanced', '-rc', 'cqp', '-qp_i', '20', '-qp_p', '20']
+    },
+    {
+        codec: 'h264_qsv',
+        label: 'Intel QuickSync',
+        shortLabel: 'Intel QSV',
+        ffmpegVideoArgs: ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '20']
+    }
+];
+
+function detectGpuEncoderOnce() {
+    if (gpuDetectionPromise) return gpuDetectionPromise;
+    gpuDetectionPromise = (async () => {
+        const isCloud = Boolean(process.env.RENDER || process.env.RAILWAY_ENVIRONMENT || process.env.FLY_APP_NAME);
+        const allowProbe = !isCloud && (process.platform === 'win32' || process.env.ULT_ENABLE_GPU_PROBE === '1');
+        if (!allowProbe) {
+            detectedGpuEncoder = { ...CPU_FALLBACK_ENCODER };
+            console.log('[GPU] Cloud/non-Windows environment detected — using CPU libx264 encoder.');
+            return detectedGpuEncoder;
+        }
+        for (const cand of GPU_ENCODER_CANDIDATES) {
+            try {
+                await execFileAsync('ffmpeg', [
+                    '-hide_banner', '-loglevel', 'error',
+                    '-f', 'lavfi', '-i', 'color=c=black:s=256x256:d=0.1',
+                    '-frames:v', '1',
+                    ...cand.ffmpegVideoArgs,
+                    '-pix_fmt', 'yuv420p',
+                    '-f', 'null', '-'
+                ], { timeout: 5000, windowsHide: true });
+                detectedGpuEncoder = { available: true, ...cand };
+                console.log(`[GPU] Hardware encoder verified & enabled: ${cand.label} (${cand.codec})`);
+                return detectedGpuEncoder;
+            } catch (e) {
+                // Encoder unavailable on this machine; try next candidate
+            }
+        }
+        detectedGpuEncoder = { ...CPU_FALLBACK_ENCODER };
+        console.log('[GPU] No hardware H.264 encoder available — using CPU libx264 fallback.');
+        return detectedGpuEncoder;
+    })();
+    return gpuDetectionPromise;
+}
+
+// Kick off non-blocking GPU probe right on startup
+detectGpuEncoderOnce();
+
 // Initialize cookies on startup once from environment variable if cookies.txt does not exist
 const initialCookiesPath = path.join(__dirname, 'cookies.txt');
 if (process.env.YOUTUBE_COOKIES && !fs.existsSync(initialCookiesPath)) {
@@ -573,6 +642,7 @@ function buildValidatedYtdlpStep(tokens, { jobDir, isolateJob, includeCookies = 
 
     const isYT = urlHostMatches(url, ['youtube.com', 'youtu.be']);
     const isKick = urlHostMatches(url, ['kick.com']);
+    const isTwitch = urlHostMatches(url, ['twitch.tv']);
     const cookiesPath = includeCookies && isYT ? getCookiesFilePath(url) : '';
 
     const serverPrefix = [];
@@ -586,6 +656,8 @@ function buildValidatedYtdlpStep(tokens, { jobDir, isolateJob, includeCookies = 
         if (!hasExtractorArgs) {
             serverPrefix.push('--extractor-args', `youtube:player_client=${getYtdlpExtractorClients(Boolean(cookiesPath))}`);
         }
+    } else if ((isTwitch || isKick) && !userFlags.includes('--concurrent-fragments')) {
+        serverPrefix.push('--concurrent-fragments', '5');
     }
     if (!hasOutput) {
         const defaultOut = resolveSafeDownloadsPath('downloads/%(title)s.%(ext)s', { jobDir, isolateJob, allowTemplate: true });
@@ -2259,13 +2331,31 @@ const server = http.createServer((req, res) => {
 
     // API Health Check
     if (pathname === '/api/health') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({
-            status: 'ok',
-            server: 'ULTDownloader Backend',
-            uptime: process.uptime(),
-            groqConfigured: Boolean(process.env.GROQ_API_KEY)
-        }));
+        detectGpuEncoderOnce().then((gpu) => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                status: 'ok',
+                server: 'ULTDownloader Backend',
+                uptime: process.uptime(),
+                groqConfigured: Boolean(process.env.GROQ_API_KEY),
+                gpuEncoder: {
+                    available: gpu.available,
+                    codec: gpu.codec,
+                    label: gpu.label,
+                    shortLabel: gpu.shortLabel
+                }
+            }));
+        }).catch(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                status: 'ok',
+                server: 'ULTDownloader Backend',
+                uptime: process.uptime(),
+                groqConfigured: Boolean(process.env.GROQ_API_KEY),
+                gpuEncoder: { available: false, codec: 'libx264', label: 'CPU (libx264)', shortLabel: 'CPU x264' }
+            }));
+        });
+        return;
     }
 
     // API Channel Video Browser: list a streamer's VODs / highlights / clips on Twitch or Kick
@@ -2359,7 +2449,16 @@ const server = http.createServer((req, res) => {
                             const data = await fetchKickJson(`https://kick.com/api/v1/video/${encodeURIComponent(vodId)}`);
                             const previewUrl = data?.source || data?.livestream?.source || '';
                             if (previewUrl) {
-                                const payload = { success: true, platform, vodId, previewUrl, title: data?.livestream?.session_title || data?.session_title || '' };
+                                const rawDur = Number(data?.duration || data?.livestream?.duration || 0);
+                                const durationSec = rawDur > 100000 ? Math.round(rawDur / 1000) : Math.round(rawDur);
+                                const payload = {
+                                    success: true,
+                                    platform,
+                                    vodId,
+                                    previewUrl,
+                                    title: data?.livestream?.session_title || data?.session_title || '',
+                                    duration: durationSec > 0 ? durationSec : 0
+                                };
                                 setBoundedCache(clipPreviewCache, cacheKey, { payload, expires: Date.now() + 10 * 60 * 1000 }, 80);
                                 res.writeHead(200, { 'Content-Type': 'application/json' });
                                 return res.end(JSON.stringify(payload));
@@ -2388,7 +2487,14 @@ const server = http.createServer((req, res) => {
                         const clipObj = data?.clip || data;
                         const previewUrl = clipObj?.clip_url || clipObj?.video_url || '';
                         if (previewUrl) {
-                            const payload = { success: true, platform, slug, previewUrl, title: clipObj?.title || '' };
+                            const payload = {
+                                success: true,
+                                platform,
+                                slug,
+                                previewUrl,
+                                title: clipObj?.title || '',
+                                duration: Number(clipObj?.duration) || 0
+                            };
                             setBoundedCache(clipPreviewCache, cacheKey, { payload, expires: Date.now() + 10 * 60 * 1000 }, 80);
                             res.writeHead(200, { 'Content-Type': 'application/json' });
                             return res.end(JSON.stringify(payload));
@@ -2416,15 +2522,17 @@ const server = http.createServer((req, res) => {
             return res.end(JSON.stringify({ error: 'Server is currently busy processing other downloads. Try again in a few seconds.' }));
         }
 
-        readJsonBody(req).then(({ command, tabId, cropMode }) => {
+        readJsonBody(req).then(async ({ command, tabId, cropMode, useGpu = true }) => {
             if (!command) {
                 res.writeHead(400, { 'Content-Type': 'application/json' });
                 return res.end(JSON.stringify({ error: 'Command required' }));
             }
 
+            await detectGpuEncoderOnce();
             const isLocal = isLocalClient(req);
-            const singleFileTabs = new Set(['tab-quick-download', 'tab-section-clipper', 'tab-silence-cutter', 'tab-file-converter']);
-            const isolateJob = singleFileTabs.has(tabId) || (!tabId && !String(command).includes('robocopy') && !String(command).includes('/shorts') && !String(command).includes('/yt-sections'));
+            const gpuEnabledForJob = Boolean(useGpu !== false && detectedGpuEncoder.available && isLocal);
+            const isolatedTabs = new Set(['tab-quick-download', 'tab-section-clipper', 'tab-multi-section', 'tab-silence-cutter', 'tab-file-converter']);
+            const isolateJob = isolatedTabs.has(tabId) || (!tabId && !String(command).includes('robocopy') && !String(command).includes('/shorts'));
             const jobId = isolateJob ? `${Date.now()}_${crypto.randomBytes(4).toString('hex')}` : null;
             const jobDir = isolateJob ? path.join(DOWNLOADS_DIR, `.job_${jobId}`) : null;
 
@@ -2451,11 +2559,85 @@ const server = http.createServer((req, res) => {
                 }
             }
 
+            const sanitizeTemplateTitle = (raw) => String(raw || '').replace(/[\\/:*?"<>|$]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 90);
+            const rewriteKickStepWithDirectUrl = (st, directUrl, fallbackTitle = '') => {
+                const nextArgs = [...st.args];
+                nextArgs[nextArgs.length - 1] = directUrl;
+                // Avoid yt-dlp naming an .m3u8 download "master.mp4" if user left Title blank
+                if (fallbackTitle) {
+                    const safeTitle = sanitizeTemplateTitle(fallbackTitle);
+                    if (safeTitle) {
+                        for (let i = 0; i < nextArgs.length - 1; i++) {
+                            if ((nextArgs[i] === '-o' || nextArgs[i] === '--output') && nextArgs[i + 1].includes('%(title)s')) {
+                                nextArgs[i + 1] = nextArgs[i + 1].replace(/%\(title\)s/g, safeTitle);
+                            }
+                        }
+                    }
+                }
+                return { ...st, args: nextArgs, url: directUrl, originalUrl: st.originalUrl || st.url, usedKickDirectCache: true };
+            };
+
+            // Pre-resolve Kick VODs from clipPreviewCache immediately so downloads skip yt-dlp's slow 404 retry cycle
+            let preResolvedKickFromCache = false;
+            parsedPlan.steps = parsedPlan.steps.map(st => {
+                if (st.bin === 'yt-dlp' && st.isKick && st.url) {
+                    const vodMatch = st.url.match(/kick\.com\/[^\/\s"']+\/videos?\/([A-Za-z0-9_-]+)|kick\.com\/videos?\/([A-Za-z0-9_-]+)/i);
+                    const vodId = vodMatch ? (vodMatch[1] || vodMatch[2]) : '';
+                    if (vodId) {
+                        const cached = clipPreviewCache.get(`kick:${vodId}`);
+                        if (cached && cached.expires > Date.now() && cached.payload?.previewUrl && isSafePublicHttpUrl(cached.payload.previewUrl)) {
+                            preResolvedKickFromCache = true;
+                            return rewriteKickStepWithDirectUrl(st, cached.payload.previewUrl, cached.payload.title || `Kick_VOD_${vodId.slice(0, 8)}`);
+                        }
+                    }
+                }
+                return st;
+            });
+
+            // Apply local GPU hardware acceleration (NVENC/AMF/QSV) to Exact Cuts & MP4 H.264 re-encodes, preserving CPU fallback args
+            let gpuAppliedToSteps = false;
+            if (gpuEnabledForJob) {
+                parsedPlan.steps = parsedPlan.steps.map(st => {
+                    // 1. yt-dlp Exact Frame Cut (--force-keyframes-at-cuts) on video streams
+                    if (st.bin === 'yt-dlp' && st.args.includes('--force-keyframes-at-cuts') && !st.args.includes('-x')) {
+                        const cpuFallbackArgs = [...st.args];
+                        const gpuOutArg = `ffmpeg_o:${detectedGpuEncoder.ffmpegVideoArgs.join(' ')} -pix_fmt yuv420p`;
+                        const sepIdx = st.args.indexOf('--');
+                        const nextArgs = sepIdx !== -1
+                            ? [...st.args.slice(0, sepIdx), '--downloader-args', gpuOutArg, ...st.args.slice(sepIdx)]
+                            : [...st.args, '--downloader-args', gpuOutArg];
+                        gpuAppliedToSteps = true;
+                        return { ...st, args: nextArgs, usedGpu: true, cpuFallbackArgs };
+                    }
+                    // 2. Local MP4 Converter (ffmpeg -c:v libx264)
+                    if (st.bin === 'ffmpeg') {
+                        const cvIdx = st.args.indexOf('-c:v');
+                        if (cvIdx !== -1 && st.args[cvIdx + 1] === 'libx264') {
+                            const cpuFallbackArgs = [...st.args];
+                            const nextArgs = [];
+                            for (let i = 0; i < st.args.length; i++) {
+                                if (st.args[i] === '-c:v' && st.args[i + 1] === 'libx264') {
+                                    nextArgs.push(...detectedGpuEncoder.ffmpegVideoArgs, '-pix_fmt', 'yuv420p');
+                                    i += 1;
+                                } else if ((st.args[i] === '-preset' || st.args[i] === '-crf') && st.args[i + 1] !== undefined) {
+                                    i += 1; // Replaced by hardware encoder rate-control args
+                                } else {
+                                    nextArgs.push(st.args[i]);
+                                }
+                            }
+                            gpuAppliedToSteps = true;
+                            return { ...st, args: nextArgs, usedGpu: true, cpuFallbackArgs };
+                        }
+                    }
+                    return st;
+                });
+            }
+
             const sectionDurationSec = parsedPlan.steps.reduce((max, st) => Math.max(max, st.sectionDurationSec || 0), 0);
             if (sectionDurationSec > 0) {
-                console.log(`[Server] Detected clip target duration: ${sectionDurationSec}s`);
+                console.log(`[Server] Detected clip target duration: ${sectionDurationSec}s (${parsedPlan.steps.length} step(s))`);
             }
-            console.log(`[Server Executing Validated Plan]: ${parsedPlan.steps.map(s => `${s.bin} (${s.args.length} args)`).join(' && ')}`);
+            console.log(`[Server Executing Validated Plan]: ${parsedPlan.steps.map(s => `${s.bin} (${s.args.length} args${s.usedGpu ? ', GPU:' + detectedGpuEncoder.codec : ''})`).join(' && ')}`);
 
             activeExecJobs += 1;
             let jobSlotReleased = false;
@@ -2473,11 +2655,17 @@ const server = http.createServer((req, res) => {
                 'X-Accel-Buffering': 'no'
             });
 
+            const initMsg = preResolvedKickFromCache
+                ? `[Kick Instant Cache] Reusing already-resolved Kick HLS stream${gpuAppliedToSteps ? ` · ${detectedGpuEncoder.label} GPU enabled` : ''}!`
+                : (gpuAppliedToSteps
+                    ? `[GPU Hardware Acceleration] Using ${detectedGpuEncoder.label} (${detectedGpuEncoder.codec}) for fast local encoding...`
+                    : '[Download Initiated] Connecting to stream & buffering media segments...');
+
             res.write(JSON.stringify({
-                text: '[Download Initiated] Connecting to stream & buffering media segments...',
-                type: 'system',
-                percent: 0.1,
-                speed: '--',
+                text: initMsg,
+                type: (preResolvedKickFromCache || gpuAppliedToSteps) ? 'info' : 'system',
+                percent: 0.5,
+                speed: gpuAppliedToSteps ? detectedGpuEncoder.shortLabel : (preResolvedKickFromCache ? 'Direct HLS' : '--'),
                 eta: '--'
             }) + '\n');
 
@@ -2491,14 +2679,23 @@ const server = http.createServer((req, res) => {
                 }
             };
 
+            const killChildProcessTree = (childProc) => {
+                if (!childProc || childProc.killed) return;
+                if (process.platform === 'win32' && Number.isInteger(childProc.pid) && childProc.pid > 0) {
+                    try {
+                        execFile('taskkill', ['/pid', String(childProc.pid), '/t', '/f'], { windowsHide: true }, () => {});
+                    } catch (e) {}
+                }
+                try { childProc.kill('SIGTERM'); } catch (e) {}
+            };
+
             res.on('close', () => {
                 if (!res.writableFinished) {
                     clientAborted = true;
                     clearProcessTimeout();
                     releaseJobSlot();
-                    if (activeChild && !activeChild.killed) {
-                        try { activeChild.kill('SIGTERM'); } catch (e) {}
-                    }
+                    killChildProcessTree(activeChild);
+                    setTimeout(() => cleanupJobDir(), 500);
                 }
             });
 
@@ -2540,47 +2737,68 @@ const server = http.createServer((req, res) => {
                     cookiesRejectedByYouTube = false;
                 }
                 let outputFile = null;
+                let downloadToken = null;
+                let fileName = null;
+                const outputFiles = [];
+
                 if (finalCode === 0) {
                     try {
                         const searchRoot = jobDir || path.join(__dirname, 'downloads');
                         const minTime = jobDir ? 0 : (Date.now() - 120000);
                         const allFiles = scanDirRecursive(searchRoot, minTime);
                         if (allFiles.length > 0) {
-                            allFiles.sort((a, b) => b.t - a.t || b.s - a.s);
-                            outputFile = path.relative(__dirname, allFiles[0].p).replace(/\\/g, '/');
+                            // Prune expired download tokens first
+                            for (const [k, v] of downloadTokens) {
+                                if (v.expires < Date.now()) {
+                                    if (v.cleanupTimer) clearTimeout(v.cleanupTimer);
+                                    downloadTokens.delete(k);
+                                    if (v.jobDir) {
+                                        const stillUsed = [...downloadTokens.values()].some(other => other.jobDir === v.jobDir);
+                                        if (!stillUsed) {
+                                            try { fs.rmSync(v.jobDir, { recursive: true, force: true }); } catch (e) {}
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (tabId === 'tab-multi-section' && allFiles.length > 1) {
+                                // Chronological order for multi-section batch (#1, #2, #3...)
+                                allFiles.sort((a, b) => a.t - b.t);
+                                for (const f of allFiles) {
+                                    if (!fs.existsSync(f.p)) continue;
+                                    const tok = crypto.randomBytes(16).toString('hex');
+                                    const fname = path.basename(f.p);
+                                    downloadTokens.set(tok, { absPath: f.p, jobDir, sharedJobDir: true, expires: Date.now() + 900000 });
+                                    outputFiles.push({ fileName: fname, downloadToken: tok });
+                                }
+                                outputFile = path.relative(__dirname, allFiles[0].p).replace(/\\/g, '/');
+                                downloadToken = outputFiles[0]?.downloadToken || null;
+                                fileName = outputFiles[0]?.fileName || null;
+                            } else {
+                                allFiles.sort((a, b) => b.t - a.t || b.s - a.s);
+                                outputFile = path.relative(__dirname, allFiles[0].p).replace(/\\/g, '/');
+                                const absFilePath = allFiles[0].p;
+                                if (fs.existsSync(absFilePath)) {
+                                    downloadToken = crypto.randomBytes(16).toString('hex');
+                                    fileName = path.basename(absFilePath);
+                                    downloadTokens.set(downloadToken, { absPath: absFilePath, jobDir, sharedJobDir: false, expires: Date.now() + 600000 });
+                                    outputFiles.push({ fileName, downloadToken });
+                                }
+                            }
+                            console.log(`[Server] Ready files: ${outputFiles.length} (${outputFiles.map(f => f.fileName).join(', ')})`);
                         }
                     } catch (e) {}
                 }
 
-                let downloadToken = null;
-                let fileName = null;
-                if (finalCode === 0 && outputFile) {
-                    const absFilePath = path.join(__dirname, outputFile);
-                    console.log(`[Server] Output file: ${absFilePath}, exists: ${fs.existsSync(absFilePath)}`);
-                    if (fs.existsSync(absFilePath)) {
-                        downloadToken = crypto.randomBytes(16).toString('hex');
-                        fileName = path.basename(absFilePath);
-                        downloadTokens.set(downloadToken, { absPath: absFilePath, jobDir, expires: Date.now() + 600000 });
-                        console.log(`[Server] Token created: ${downloadToken} for file: ${fileName}`);
-                        for (const [k, v] of downloadTokens) {
-                            if (v.expires < Date.now()) {
-                                if (v.cleanupTimer) clearTimeout(v.cleanupTimer);
-                                if (v.jobDir) {
-                                    try { fs.rmSync(v.jobDir, { recursive: true, force: true }); } catch (e) {}
-                                }
-                                downloadTokens.delete(k);
-                            }
-                        }
-                    }
-                } else if (finalCode !== 0 || !outputFile) {
+                if (finalCode !== 0 || outputFiles.length === 0) {
                     cleanupJobDir();
                 }
 
-                res.write(JSON.stringify({ done: true, exitCode: finalCode, outputFile, downloadToken, fileName }) + '\n');
+                res.write(JSON.stringify({ done: true, exitCode: finalCode, outputFile, downloadToken, fileName, outputFiles }) + '\n');
                 res.end();
             };
 
-            const maybeRunVerticalCrop = (code, lastStepUsedYtCookies) => {
+            const maybeRunVerticalCrop = (code, lastStepUsedYtCookies, { forceCpu = false } = {}) => {
                 const needsVerticalCrop = code === 0 && (cropMode === 'vertical_crop' || cropMode === 'vertical_blur') && jobDir;
                 if (!needsVerticalCrop) {
                     return finishResponse(code, lastStepUsedYtCookies);
@@ -2598,33 +2816,40 @@ const server = http.createServer((req, res) => {
                 const tempCroppedFile = path.join(parsedRaw.dir, `.tmp_9x16_${parsedRaw.name}.mp4`);
                 const finalCroppedFile = path.join(parsedRaw.dir, `${finalBaseName}.mp4`);
 
+                const useGpuForCrop = gpuEnabledForJob && !forceCpu;
+                const videoEncArgs = useGpuForCrop
+                    ? [...detectedGpuEncoder.ffmpegVideoArgs, '-pix_fmt', 'yuv420p']
+                    : [...CPU_FALLBACK_ENCODER.ffmpegVideoArgs, '-pix_fmt', 'yuv420p'];
+                const encLabel = useGpuForCrop ? detectedGpuEncoder.label : 'CPU x264';
+
                 const cropArgs = cropMode === 'vertical_blur'
                     ? [
                         '-y', '-i', rawFile,
                         '-filter_complex', '[0:v]scale=1080:1920:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1920:(iw-1080)/2:(ih-1920)/2,boxblur=25:2[bg];[0:v]scale=1080:-2:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1',
-                        '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p',
+                        ...videoEncArgs,
                         '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempCroppedFile
                     ]
                     : [
                         '-y', '-i', rawFile,
                         '-vf', 'scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920:(iw-1080)/2:(ih-1920)/2,setsar=1',
-                        '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p',
+                        ...videoEncArgs,
                         '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempCroppedFile
                     ];
 
                 res.write(JSON.stringify({
-                    text: `[Vertical 9:16 Render] Formatting clip (${cropMode === 'vertical_blur' ? '9:16 Blurred Backdrop' : '9:16 Center Crop'})...`,
+                    text: `[Vertical 9:16 Render · ${encLabel}] Formatting clip (${cropMode === 'vertical_blur' ? '9:16 Blurred Backdrop' : '9:16 Center Crop'})...`,
                     type: 'system',
                     percent: 90,
-                    speed: 'FFmpeg 9:16',
-                    eta: 'Rendering...'
+                    speed: useGpuForCrop ? detectedGpuEncoder.shortLabel : 'FFmpeg 9:16',
+                    eta: 'Rendering...',
+                    status: `Rendering 9:16 (${encLabel})...`
                 }) + '\n');
 
                 const cropChild = spawn('ffmpeg', cropArgs, { shell: false, windowsHide: true });
                 activeChild = cropChild;
                 clearProcessTimeout();
                 processTimeout = setTimeout(() => {
-                    try { cropChild.kill('SIGTERM'); } catch (e) {}
+                    killChildProcessTree(cropChild);
                 }, 10 * 60 * 1000);
 
                 if (cropChild.stderr) {
@@ -2635,7 +2860,7 @@ const server = http.createServer((req, res) => {
                         if (m && sectionDurationSec > 0) {
                             const sec = parseTimestampToSeconds(m[1]);
                             const pct = Math.min(99.5, 90 + (sec / sectionDurationSec) * 9.5);
-                            res.write(JSON.stringify({ percent: parseFloat(pct.toFixed(1)), speed: 'FFmpeg 9:16', eta: 'Encoding' }) + '\n');
+                            res.write(JSON.stringify({ percent: parseFloat(pct.toFixed(1)), speed: useGpuForCrop ? detectedGpuEncoder.shortLabel : 'FFmpeg 9:16', eta: 'Encoding', status: `Rendering 9:16 (${encLabel})...` }) + '\n');
                         }
                     });
                 }
@@ -2644,15 +2869,22 @@ const server = http.createServer((req, res) => {
                     if (cropCode === 0 && fs.existsSync(tempCroppedFile)) {
                         try { fs.unlinkSync(rawFile); } catch (e) {}
                         try { fs.renameSync(tempCroppedFile, finalCroppedFile); } catch (e) {}
-                        res.write(JSON.stringify({ text: '[Vertical 9:16 Render] Ready for Shorts / TikTok / Reels!', type: 'success', percent: 100 }) + '\n');
+                        res.write(JSON.stringify({ text: `[Vertical 9:16 Render · ${encLabel}] Ready for Shorts / TikTok / Reels!`, type: 'success', percent: 100 }) + '\n');
                         return finishResponse(0, lastStepUsedYtCookies);
                     }
                     try { if (fs.existsSync(tempCroppedFile)) fs.unlinkSync(tempCroppedFile); } catch (e) {}
+                    if (useGpuForCrop) {
+                        res.write(JSON.stringify({ text: `[GPU Fallback] ${detectedGpuEncoder.label} 9:16 render failed — retrying cleanly on CPU (libx264)...`, type: 'system', percent: 90 }) + '\n');
+                        return maybeRunVerticalCrop(0, lastStepUsedYtCookies, { forceCpu: true });
+                    }
                     res.write(JSON.stringify({ text: '[Vertical 9:16 Warning] Crop encode failed; falling back to original cut.', type: 'system' }) + '\n');
                     finishResponse(0, lastStepUsedYtCookies);
                 });
                 cropChild.on('error', () => {
                     clearProcessTimeout();
+                    if (useGpuForCrop) {
+                        return maybeRunVerticalCrop(0, lastStepUsedYtCookies, { forceCpu: true });
+                    }
                     finishResponse(0, lastStepUsedYtCookies);
                 });
             };
@@ -2661,16 +2893,34 @@ const server = http.createServer((req, res) => {
                 const step = steps[stepIndex];
                 if (!step) return maybeRunVerticalCrop(0, false);
 
+                const totalSteps = Math.max(1, steps.length);
+                const stepDurationSec = step.sectionDurationSec || sectionDurationSec || 0;
+                const stepBasePct = (stepIndex / totalSteps) * 100;
+                const stepWeightPct = 100 / totalSteps;
+                const stepPrefixLabel = totalSteps > 1 ? `Clip ${stepIndex + 1}/${totalSteps} · ` : '';
+                const hasVerticalPost = (cropMode === 'vertical_crop' || cropMode === 'vertical_blur') && Boolean(jobDir);
+                const effectiveMaxPct = hasVerticalPost ? 89.5 : 99.5;
+
+                if (totalSteps > 1) {
+                    res.write(JSON.stringify({
+                        text: `[Batch ${stepIndex + 1}/${totalSteps}] Extracting section ${stepIndex + 1} of ${totalSteps}...`,
+                        type: 'system',
+                        percent: parseFloat(Math.max(0.5, stepBasePct).toFixed(1)),
+                        status: `${stepPrefixLabel}Starting section...`
+                    }) + '\n');
+                }
+
                 const child = spawn(step.bin, step.args, { shell: false, windowsHide: true });
                 activeChild = child;
                 clearProcessTimeout();
                 processTimeout = setTimeout(() => {
-                    try { child.kill('SIGTERM'); } catch (e) {}
+                    killChildProcessTree(child);
                 }, 10 * 60 * 1000);
 
                 let hasInvalidCookies = false;
                 let sawBotOrFormatError = false;
                 let currentPhase = 'video';
+                let maxStepLocalPct = 0;
 
                 const handleOutput = (data, defaultType = 'info') => {
                     if (clientAborted || res.writableEnded) return;
@@ -2693,17 +2943,28 @@ const server = http.createServer((req, res) => {
                         let percentMatch = trimmed.match(/\[download\]\s+(\d+(?:\.\d+)?)%/i);
                         let speedMatch = trimmed.match(/at\s+([0-9\.]+\s*[KMGk]?i?B\/s)/i) || trimmed.match(/speed=\s*([0-9\.]+\s*x)/i);
                         let etaMatch = trimmed.match(/ETA\s+([0-9:]+)/i);
+                        let statusLabel = null;
 
                         if (trimmed.includes('[download] Destination:')) {
                             if (/\.(m4a|webm|opus|mp3|aac)$/i.test(trimmed) || trimmed.includes('.f140') || trimmed.includes('.f251')) {
                                 currentPhase = 'audio';
+                                statusLabel = `${stepPrefixLabel}Cutting Audio Stream...`;
+                            } else {
+                                statusLabel = `${stepPrefixLabel}Cutting Video Stream...`;
                             }
                         } else if (trimmed.includes('[Merger]') || trimmed.includes('[Fixup')) {
-                            percentMatch = [null, '99.0'];
-                            speedMatch = speedMatch || [null, 'Merging MP4...'];
-                        } else if (trimmed.includes('[ExtractAudio]')) {
                             percentMatch = [null, '98.5'];
+                            speedMatch = speedMatch || [null, 'Merging MP4...'];
+                            statusLabel = `${stepPrefixLabel}Merging MP4...`;
+                        } else if (trimmed.includes('[ExtractAudio]')) {
+                            percentMatch = [null, '98.0'];
                             speedMatch = speedMatch || [null, 'Extracting Audio...'];
+                            statusLabel = `${stepPrefixLabel}Extracting Audio...`;
+                        }
+
+                        let localPct = percentMatch ? parseFloat(percentMatch[1]) : null;
+                        if (localPct !== null && currentPhase === 'audio' && trimmed.startsWith('[download]')) {
+                            localPct = 82 + localPct * 0.14;
                         }
 
                         if (trimmed.includes('time=') && (trimmed.includes('frame=') || trimmed.includes('size='))) {
@@ -2711,14 +2972,20 @@ const server = http.createServer((req, res) => {
                             const ffmpegSpeedMatch = trimmed.match(/speed=\s*([0-9\.]+)x/i);
                             if (timeMatch) {
                                 const curSec = parseTimestampToSeconds(timeMatch[1]);
-                                if (sectionDurationSec > 0) {
-                                    const calcPercent = Math.min(99.5, Math.max(0.1, (curSec / sectionDurationSec) * 100));
-                                    percentMatch = [null, calcPercent.toFixed(1)];
+                                if (stepDurationSec > 0) {
+                                    const rawRatio = Math.min(1, Math.max(0.01, curSec / stepDurationSec));
+                                    if (currentPhase === 'audio') {
+                                        localPct = 82 + rawRatio * 14;
+                                        statusLabel = `${stepPrefixLabel}Cutting Audio Stream...`;
+                                    } else {
+                                        localPct = step.isYT ? (rawRatio * 82) : (rawRatio * 96);
+                                        statusLabel = `${stepPrefixLabel}Cutting Video Stream...`;
+                                    }
                                     if (ffmpegSpeedMatch) {
                                         const speedMultiplier = parseFloat(ffmpegSpeedMatch[1]) || 1;
                                         speedMatch = [null, `${ffmpegSpeedMatch[1]}x`];
                                         if (speedMultiplier > 0) {
-                                            const remainingSec = Math.max(0, sectionDurationSec - curSec);
+                                            const remainingSec = Math.max(0, stepDurationSec - curSec);
                                             const etaSeconds = Math.round(remainingSec / speedMultiplier);
                                             const m = Math.floor(etaSeconds / 60).toString().padStart(2, '0');
                                             const s = (etaSeconds % 60).toString().padStart(2, '0');
@@ -2726,26 +2993,30 @@ const server = http.createServer((req, res) => {
                                         }
                                     }
                                 } else {
-                                    percentMatch = [null, Math.min(99, Math.floor(curSec)).toString()];
+                                    localPct = Math.min(95, Math.floor(curSec));
                                 }
                             }
+                        }
+
+                        let mappedPercent = null;
+                        if (localPct !== null && Number.isFinite(localPct)) {
+                            // Keep progress monotonic within the step (prevents 99% -> 2% jumps on 2-pass video+audio cuts)
+                            maxStepLocalPct = Math.max(maxStepLocalPct, Math.min(99, localPct));
+                            const globalPct = stepBasePct + (maxStepLocalPct / 100) * stepWeightPct;
+                            mappedPercent = parseFloat(Math.min(effectiveMaxPct, globalPct).toFixed(1));
                         }
 
                         let logType = defaultType;
                         if (trimmed.includes('[Ready]') || trimmed.includes('100%')) logType = 'success';
                         else if (trimmed.includes('[Error]') || trimmed.includes('ERROR:')) logType = 'error';
 
-                        let mappedPercent = percentMatch ? parseFloat(percentMatch[1]) : null;
-                        if (mappedPercent !== null && currentPhase === 'audio' && trimmed.startsWith('[download]')) {
-                            mappedPercent = parseFloat((88 + mappedPercent * 0.1).toFixed(1));
-                        }
-
                         res.write(JSON.stringify({
                             text: trimmed,
                             type: logType,
                             percent: mappedPercent,
                             speed: speedMatch ? speedMatch[1] : null,
-                            eta: etaMatch ? etaMatch[1] : null
+                            eta: etaMatch ? etaMatch[1] : null,
+                            status: statusLabel
                         }) + '\n');
                     });
                 };
@@ -2770,6 +3041,22 @@ const server = http.createServer((req, res) => {
                                 console.log('[Cookies] Auto-deleted expired cookies.txt file.');
                             }
                         } catch (e) {}
+                    }
+
+                    // Auto-retry once with CPU libx264 if GPU hardware encode step failed
+                    if (code !== 0 && step.usedGpu && Array.isArray(step.cpuFallbackArgs)) {
+                        const fallbackSteps = steps.map((st, idx) => {
+                            if (idx !== stepIndex) return st;
+                            return { ...st, args: st.cpuFallbackArgs, usedGpu: false, cpuFallbackArgs: null };
+                        });
+                        res.write(JSON.stringify({
+                            text: `[GPU Fallback] ${detectedGpuEncoder.label} step exited (${code}) — retrying seamlessly with CPU (libx264)...`,
+                            type: 'system',
+                            percent: parseFloat(Math.max(1, stepBasePct).toFixed(1)),
+                            speed: 'CPU Fallback',
+                            eta: '--'
+                        }) + '\n');
+                        return runStepSequence(fallbackSteps, stepIndex, { allowRetry });
                     }
 
                     // Auto-retry once without cookies if cookie-authenticated YT attempt hit bot/cookie rejection
@@ -2798,8 +3085,10 @@ const server = http.createServer((req, res) => {
                     }
 
                     // Auto-retry Kick UUIDv7 VODs via webpage og:video .m3u8 when yt-dlp's legacy Kick v1 API returns 404
-                    const isKickVodUrl = step.bin === 'yt-dlp' && step.isKick && step.url && /kick\.com\/[^\s"']+\/videos?\/[A-Za-z0-9_-]+/i.test(step.url);
+                    const isKickVodUrl = step.bin === 'yt-dlp' && step.isKick && step.url && !step.usedKickDirectCache && /kick\.com\/[^\s"']+\/videos?\/([A-Za-z0-9_-]+)/i.test(step.url);
                     if (code !== 0 && allowRetry && isKickVodUrl) {
+                        const kickVodMatch = step.url.match(/kick\.com\/[^\s"']+\/videos?\/([A-Za-z0-9_-]+)/i);
+                        const kickVodId = kickVodMatch ? kickVodMatch[1] : '';
                         res.write(JSON.stringify({
                             text: '[Kick VOD Resolver] Resolving direct Kick HLS stream from VOD page...',
                             type: 'system',
@@ -2813,16 +3102,23 @@ const server = http.createServer((req, res) => {
                                 return cleanupJobDir();
                             }
                             if (meta && meta.previewUrl && isSafePublicHttpUrl(meta.previewUrl)) {
-                                cleanupJobDir();
-                                if (jobDir && !fs.existsSync(jobDir)) fs.mkdirSync(jobDir, { recursive: true });
+                                if (kickVodId) {
+                                    setBoundedCache(clipPreviewCache, `kick:${kickVodId}`, {
+                                        payload: { success: true, platform: 'kick', vodId: kickVodId, previewUrl: meta.previewUrl, title: meta.title || '', thumbnail: meta.thumbnail || '' },
+                                        expires: Date.now() + 10 * 60 * 1000
+                                    }, 80);
+                                }
+                                if (stepIndex === 0) {
+                                    cleanupJobDir();
+                                    if (jobDir && !fs.existsSync(jobDir)) fs.mkdirSync(jobDir, { recursive: true });
+                                }
+                                // Patch current AND all remaining batch steps sharing the same Kick VOD URL
                                 const updatedSteps = steps.map((st, idx) => {
-                                    if (idx !== stepIndex) return st;
-                                    const nextArgs = [...st.args];
-                                    nextArgs[nextArgs.length - 1] = meta.previewUrl;
-                                    return { ...st, args: nextArgs, url: meta.previewUrl };
+                                    if (idx < stepIndex || st.url !== step.url) return st;
+                                    return rewriteKickStepWithDirectUrl(st, meta.previewUrl, meta.title || '');
                                 });
                                 res.write(JSON.stringify({
-                                    text: '[Kick VOD Resolver] Direct HLS stream found — starting download!',
+                                    text: '[Kick VOD Resolver] Direct HLS stream found & cached — starting download!',
                                     type: 'info',
                                     percent: 5,
                                     speed: 'Connecting...',
@@ -2908,7 +3204,8 @@ const server = http.createServer((req, res) => {
             entry.expires = Math.min(entry.expires, Date.now() + 90000);
             entry.cleanupTimer = setTimeout(() => {
                 downloadTokens.delete(token);
-                if (entryJobDir && fs.existsSync(entryJobDir)) {
+                const otherUsingJobDir = entryJobDir && [...downloadTokens.values()].some(v => v.jobDir === entryJobDir);
+                if (entryJobDir && !otherUsingJobDir && fs.existsSync(entryJobDir)) {
                     fs.rm(entryJobDir, { recursive: true, force: true }, (err) => {
                         if (!err) console.log(`[Server] Cleaned job folder: ${path.basename(entryJobDir)}`);
                     });
@@ -3186,20 +3483,61 @@ const server = http.createServer((req, res) => {
                     }
                 }
 
-                // 3. Kick: Direct JSON API & VOD webpage og:image resolver
+                // 3. Kick: Exact timestamp frame extraction via direct HLS/MP4 stream + og:image fallback
                 if (isKick) {
+                    const sec = parseTimestampToSeconds(timestamp);
+                    const extractStreamFrame = async (streamUrl, frameName) => {
+                        if (!streamUrl || !isSafePublicHttpUrl(streamUrl)) return null;
+                        const tsSec = Math.max(0, Math.floor(sec));
+                        const hrs = String(Math.floor(tsSec / 3600)).padStart(2, '0');
+                        const mins = String(Math.floor((tsSec % 3600) / 60)).padStart(2, '0');
+                        const secs = String(tsSec % 60).padStart(2, '0');
+                        const tsFmt = `${hrs}:${mins}:${secs}`;
+                        const outMime = outExt === 'png' ? 'image/png' : 'image/jpeg';
+                        const ffOut = outExt === 'png'
+                            ? ['-vframes', '1', '-f', 'image2', '-c:v', 'png', 'pipe:1']
+                            : ['-vframes', '1', '-f', 'image2', '-c:v', 'mjpeg', '-q:v', '3', 'pipe:1'];
+                        const ffArgs = ['-y', '-user_agent', CHROME_UA, '-ss', tsFmt, '-i', streamUrl, ...ffOut];
+                        const { stdout: frameBuf } = await execFileAsync('ffmpeg', ffArgs, { encoding: 'buffer', maxBuffer: 15 * 1024 * 1024, timeout: 20000, windowsHide: true });
+                        if (frameBuf && frameBuf.length > 500) {
+                            return {
+                                success: true,
+                                platform: 'kick',
+                                isFrame: true,
+                                source: 'direct-stream',
+                                qualityLabel: `Kick Direct Frame (${outExt.toUpperCase()})`,
+                                thumbnailUrl: `data:${outMime};base64,${frameBuf.toString('base64')}`,
+                                downloadUrl: `data:${outMime};base64,${frameBuf.toString('base64')}`,
+                                timestamp: tsFmt,
+                                filename: `${frameName}_${tsFmt.replace(/:/g, '-')}.${outExt}`
+                            };
+                        }
+                        return null;
+                    };
+
                     const clipMatch = url.match(/(?:kick\.com\/[^\/]+\/clips\/|kick\.com\/clips\/|[?&]clip=)([A-Za-z0-9_-]+)/i);
                     if (clipMatch && clipMatch[1]) {
                         try {
                             const clipData = await fetchKickJson(`https://kick.com/api/v2/clips/${encodeURIComponent(clipMatch[1])}`);
-                            const thumb = clipData?.thumbnail_url || clipData?.clip?.thumbnail_url;
+                            const clipObj = clipData?.clip || clipData;
+                            const streamUrl = clipObj?.clip_url || clipObj?.video_url || '';
+                            if (sec > 0 && streamUrl) {
+                                try {
+                                    const exact = await extractStreamFrame(streamUrl, `kick_clip_${clipMatch[1]}`);
+                                    if (exact) {
+                                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                                        return res.end(JSON.stringify(exact));
+                                    }
+                                } catch (e) {}
+                            }
+                            const thumb = clipObj?.thumbnail_url;
                             if (thumb) {
                                 res.writeHead(200, { 'Content-Type': 'application/json' });
                                 return res.end(JSON.stringify({
                                     success: true,
                                     platform: 'kick',
                                     thumbnailUrl: thumb,
-                                    title: clipData?.title || 'kick_clip',
+                                    title: clipObj?.title || 'kick_clip',
                                     timestamp: timestamp || '00:00:00',
                                     filename: `kick_clip_${clipMatch[1]}_thumb.jpg`
                                 }));
@@ -3210,14 +3548,32 @@ const server = http.createServer((req, res) => {
                     if (vodMatch && (vodMatch[1] || vodMatch[2])) {
                         const vodId = vodMatch[1] || vodMatch[2];
                         try {
-                            const meta = await fetchKickPageMeta(url);
-                            if (meta && meta.thumbnail) {
+                            let cachedPayload = clipPreviewCache.get(`kick:${vodId}`)?.payload || null;
+                            if (!cachedPayload || !cachedPayload.previewUrl) {
+                                const meta = await fetchKickPageMeta(url);
+                                if (meta && meta.previewUrl) {
+                                    cachedPayload = { success: true, platform: 'kick', vodId, previewUrl: meta.previewUrl, title: meta.title || '', thumbnail: meta.thumbnail || '' };
+                                    setBoundedCache(clipPreviewCache, `kick:${vodId}`, { payload: cachedPayload, expires: Date.now() + 10 * 60 * 1000 }, 80);
+                                } else if (meta && meta.thumbnail) {
+                                    cachedPayload = { thumbnail: meta.thumbnail, title: meta.title || '' };
+                                }
+                            }
+                            if (sec >= 0 && timestamp && cachedPayload?.previewUrl) {
+                                try {
+                                    const exact = await extractStreamFrame(cachedPayload.previewUrl, `kick_vod_${vodId.slice(0, 8)}`);
+                                    if (exact) {
+                                        res.writeHead(200, { 'Content-Type': 'application/json' });
+                                        return res.end(JSON.stringify(exact));
+                                    }
+                                } catch (e) {}
+                            }
+                            if (cachedPayload && cachedPayload.thumbnail) {
                                 res.writeHead(200, { 'Content-Type': 'application/json' });
                                 return res.end(JSON.stringify({
                                     success: true,
                                     platform: 'kick',
-                                    thumbnailUrl: meta.thumbnail,
-                                    title: meta.title || `kick_vod_${vodId.slice(0, 8)}`,
+                                    thumbnailUrl: cachedPayload.thumbnail,
+                                    title: cachedPayload.title || `kick_vod_${vodId.slice(0, 8)}`,
                                     timestamp: timestamp || '00:00:00',
                                     filename: `kick_vod_${vodId.slice(0, 8)}_thumb.jpg`
                                 }));
@@ -3918,9 +4274,93 @@ const server = http.createServer((req, res) => {
                                     }
                                 } catch (e) {}
                             }
+                            // For Twitch VODs, use instant GQL (25ms) to get both Title & total Duration for the timeline
+                const twitchVodMatch = cleanTitleUrl.match(/twitch\.tv\/videos\/(\d{6,})/i);
+                if (twitchVodMatch && twitchVodMatch[1]) {
+                    const vodId = twitchVodMatch[1];
+                    const payload = JSON.stringify({
+                        query: `query { video(id: "${vodId}") { title, lengthSeconds } }`
+                    });
+                    const reqGql = https.request('https://gql.twitch.tv/gql', {
+                        method: 'POST',
+                        headers: {
+                            'Client-Id': 'kimne78kx3ncx6brgo4mv6wki5h1ko',
+                            'Content-Type': 'application/json',
+                            'Content-Length': Buffer.byteLength(payload)
+                        },
+                        timeout: 6000
+                    }, gqlRes => {
+                        let dataStr = '';
+                        gqlRes.on('data', chunk => dataStr += chunk);
+                        gqlRes.on('end', () => {
+                            try {
+                                const parsed = JSON.parse(dataStr);
+                                const video = parsed?.data?.video;
+                                if (video && video.title) {
+                                    console.log(`[Server Twitch VOD Title Fetched via GQL]: "${video.title}" (${video.lengthSeconds || 0}s)`);
+                                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                                    return res.end(JSON.stringify({
+                                        success: true,
+                                        title: video.title,
+                                        duration: Number(video.lengthSeconds) || 0
+                                    }));
+                                }
+                            } catch (e) {}
                             runYtdlpTitleFetch();
+                        });
+                    });
+                    reqGql.on('error', () => runYtdlpTitleFetch());
+                    reqGql.on('timeout', () => { reqGql.destroy(); runYtdlpTitleFetch(); });
+                    reqGql.write(payload);
+                    reqGql.end();
+                    return;
+                }
+
+                runYtdlpTitleFetch();
                         })
                         .catch(() => runYtdlpTitleFetch());
+                    return;
+                }
+
+                // For Twitch VODs, use instant GQL (25ms) to get both Title & total Duration for the timeline
+                const twitchVodMatch = cleanTitleUrl.match(/twitch\.tv\/videos\/(\d{6,})/i);
+                if (twitchVodMatch && twitchVodMatch[1]) {
+                    const vodId = twitchVodMatch[1];
+                    const payload = JSON.stringify({
+                        query: `query { video(id: "${vodId}") { title, lengthSeconds } }`
+                    });
+                    const reqGql = https.request('https://gql.twitch.tv/gql', {
+                        method: 'POST',
+                        headers: {
+                            'Client-Id': 'kimne78kx3ncx6brgo4mv6wki5h1ko',
+                            'Content-Type': 'application/json',
+                            'Content-Length': Buffer.byteLength(payload)
+                        },
+                        timeout: 6000
+                    }, gqlRes => {
+                        let dataStr = '';
+                        gqlRes.on('data', chunk => dataStr += chunk);
+                        gqlRes.on('end', () => {
+                            try {
+                                const parsed = JSON.parse(dataStr);
+                                const video = parsed?.data?.video;
+                                if (video && video.title) {
+                                    console.log(`[Server Twitch VOD Title Fetched via GQL]: "${video.title}" (${video.lengthSeconds || 0}s)`);
+                                    res.writeHead(200, { 'Content-Type': 'application/json' });
+                                    return res.end(JSON.stringify({
+                                        success: true,
+                                        title: video.title,
+                                        duration: Number(video.lengthSeconds) || 0
+                                    }));
+                                }
+                            } catch (e) {}
+                            runYtdlpTitleFetch();
+                        });
+                    });
+                    reqGql.on('error', () => runYtdlpTitleFetch());
+                    reqGql.on('timeout', () => { reqGql.destroy(); runYtdlpTitleFetch(); });
+                    reqGql.write(payload);
+                    reqGql.end();
                     return;
                 }
 
