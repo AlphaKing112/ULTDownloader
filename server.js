@@ -7124,16 +7124,15 @@ const server = http.createServer((req, res) => {
                 let userInstruction;
 
                 if (mode === 'remake' && imageDataUrl) {
-                    systemPrompt = 'You are an expert AI image prompt writer for FLUX diffusion models. Output ONLY the final image generation prompt — no preamble, no quotes around the whole response, no bullet points, no explanations. Keep it 2–4 vivid sentences (~60–120 words).';
+                    systemPrompt = 'You are an expert AI image prompt writer for FLUX diffusion models. Output ONLY the final image generation prompt — no preamble, no quotes around the whole response, no bullet points, no explanations, and never write awkward all-caps phrases like "NO watermarks". Keep it 3–4 vivid sentences (~75–130 words).';
                     userInstruction = [
-                        'Look at this reference image and write a rich, cinematic FLUX text-to-image prompt that creates a 100% BRAND-NEW original photo inspired by its subject, lighting, mood, color palette, and visual energy.',
+                        'Look carefully at this reference image and write a rich, cinematic FLUX text-to-image prompt that recreates the EXACT same core subject, iconic landmarks, mood, lighting, and energy as a 100% BRAND-NEW original photograph.',
                         'IMPORTANT RULES:',
-                        '- Describe a completely fresh camera angle, brand-new different people/faces, and a fresh composition so it does NOT copy the original photo.',
-                        '- Always remove commercial brand logos on clothes/hats/signs (like gym/store logos) and watermarks.',
-                        '- If the user note asks to "keep text" or mentions specific title text, describe that exact overlay title wording in "double quotes" along with its exact font style, color, outline, curved underline, and corner position — while still making the entire photo scene behind it 100% brand-new.',
-                        '- Otherwise (if the user did NOT ask to keep text), specify NO overlay title text and NO watermarks.',
-                        '- Specify crisp photographic quality, lighting, and atmosphere.',
-                        userNote ? `USER TWEAK / STYLE (MUST FOLLOW): ${userNote}` : 'USER TWEAK: Make a clean, striking brand-new photo with NO overlay text and NO brand logos.'
+                        '- ALWAYS keep every major in-scene centerpiece, landmark, and real-world sign/number from the image (for example: if there is a New Year\'s Eve crystal ball drop, glowing "2027" numbers, a "HAPPY NEW YEAR" tower LED sign, famous buildings, fireworks, confetti, or phones held up, you MUST explicitly describe all of them in vivid detail with the exact in-scene numbers/words in "double quotes").',
+                        '- Make the composition and people 100% fresh and original: describe a slightly fresh camera angle and brand-new different people/faces so it does not copy the original photo.',
+                        '- Remove commercial brand logos on hats/clothing (e.g. gym/store logos) and watermarks.',
+                        '- Floating thumbnail overlay titles (like a big flat title banner pasted in a corner): if the user note asks to "keep text" or names specific title text, include that exact overlay title in "double quotes" with its exact font, outline, underline, and corner position; otherwise omit floating corner title banners while STILL keeping all real in-scene signs like "2027" and "HAPPY NEW YEAR".',
+                        userNote ? `USER TWEAK / STYLE (MUST FOLLOW): ${userNote}` : 'USER TWEAK: Keep all iconic in-scene landmarks, props, and real-world signs/years (like "2027"), omit only floating corner title overlays and clothing brand logos.'
                     ].join('\n');
                 } else if (imageDataUrl) {
                     systemPrompt = 'You are an expert AI image editing prompt writer for FLUX models. Output ONLY the final prompt — no preamble, no markdown, no explanations. Keep it concise and specific (2–3 sentences).';
