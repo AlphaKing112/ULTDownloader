@@ -7498,7 +7498,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } else {
             titleEl.textContent = 'Connected · No Image Model Loaded';
-            subEl.textContent = 'Open Unsloth Studio → Images to load FLUX.2-klein-4B GGUF';
+            subEl.textContent = 'Open Unsloth → Images and load flux-3-image-klein';
             if (stagePill) stagePill.textContent = 'No Model Loaded';
             if (wfWrap) {
                 wfWrap.innerHTML = `<button type="button" class="ai-mini-btn primary" onclick="openUnslothStudioWeb()"><i class="fa-solid fa-arrow-up-right-from-square"></i> Load Model in Unsloth Studio</button>`;
