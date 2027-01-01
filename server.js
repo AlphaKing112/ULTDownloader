@@ -19,6 +19,7 @@ const MAX_RATE_LIMIT_ENTRIES = 3000;
 let activeExecJobs = 0;
 let activeTranscriptJobs = 0;
 const rateLimitStore = new Map(); // bucketKey -> { count, resetAt }
+const cfDailyNeuronsStore = new Map(); // accountHash -> { dateUtc, usedNeurons }
 
 function setDefaultSecurityHeaders(res) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -6666,6 +6667,110 @@ const server = http.createServer((req, res) => {
             return 'image/png';
         };
 
+        const CF_DAILY_FREE_NEURONS = 10000;
+
+        const getUtcDateString = () => new Date().toISOString().slice(0, 10);
+
+        const getCfAccountKey = (accountId) => crypto.createHash('sha256').update(String(accountId || '')).digest('hex').slice(0, 12);
+
+        const getTrackedCfNeurons = (accountId) => {
+            const today = getUtcDateString();
+            const key = getCfAccountKey(accountId);
+            const rec = cfDailyNeuronsStore.get(key);
+            if (!rec || rec.dateUtc !== today) return 0;
+            return rec.usedNeurons;
+        };
+
+        const recordTrackedCfNeurons = (accountId, delta, { setExact = null } = {}) => {
+            const today = getUtcDateString();
+            const key = getCfAccountKey(accountId);
+            const cur = getTrackedCfNeurons(accountId);
+            const next = setExact !== null ? Math.max(0, Number(setExact) || 0) : Math.max(0, cur + (Number(delta) || 0));
+            cfDailyNeuronsStore.set(key, { dateUtc: today, usedNeurons: Math.round(next * 100) / 100 });
+            if (cfDailyNeuronsStore.size > 500) {
+                const oldest = cfDailyNeuronsStore.keys().next().value;
+                cfDailyNeuronsStore.delete(oldest);
+            }
+            return cfDailyNeuronsStore.get(key).usedNeurons;
+        };
+
+        // Official Cloudflare Workers AI Neuron formulas per model
+        const estimateCfFluxNeurons = (model, width, height, steps, refCount) => {
+            const mp = Math.max(1, (width * height) / (1024 * 1024));
+            const outTiles = Math.max(1, Math.ceil((width * height) / (512 * 512)));
+            const refMp = Math.max(0, refCount) * 0.25; // refs resized <= 512x512 (~0.25 MP each)
+            if (model === '@cf/black-forest-labs/flux-2-klein-4b') {
+                return Math.round((mp * 104.2 + refMp * 21.45) * 10) / 10;
+            }
+            if (model === '@cf/black-forest-labs/flux-2-klein-9b') {
+                const extraMp = Math.max(0, mp - 1);
+                return Math.round((1363.64 + extraMp * 181.82 + refMp * 181.82) * 10) / 10;
+            }
+            if (model === '@cf/black-forest-labs/flux-2-dev') {
+                const st = Math.max(1, parseInt(steps, 10) || 25);
+                return Math.round(((outTiles * 37.5) + (Math.max(0, refCount) * 18.75)) * st * 10) / 10;
+            }
+            if (model === '@cf/black-forest-labs/flux-1-schnell') {
+                const st = Math.max(1, parseInt(steps, 10) || 4);
+                return Math.round((outTiles * 4.8 + st * 9.6) * 10) / 10;
+            }
+            return 250;
+        };
+
+        // Best-effort live account-wide Neurons query via Cloudflare GraphQL Analytics API (works if token has Account Analytics: Read)
+        const fetchCfGraphqlTodayNeurons = async (accountId, token) => {
+            if (!/^[a-f0-9]{32}$/i.test(accountId) || !token) return { exact: false };
+            const dateUtc = getUtcDateString();
+            const query = `query ($accountTag: String!, $date: Date!) {
+                viewer {
+                    accounts(filter: { accountTag: $accountTag }) {
+                        aiInferenceAdaptiveGroups(limit: 100, filter: { date: $date }) {
+                            sum { totalNeurons }
+                        }
+                    }
+                }
+            }`;
+            try {
+                const gr = await fetch('https://api.cloudflare.com/client/v4/graphql', {
+                    method: 'POST',
+                    headers: {
+                        'Authorization': `Bearer ${token}`,
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({ query, variables: { accountTag: accountId, date: dateUtc } }),
+                    signal: AbortSignal.timeout(5000)
+                });
+                const gj = await gr.json().catch(() => null);
+                if (!gr.ok || !gj || (Array.isArray(gj.errors) && gj.errors.length)) {
+                    return { exact: false };
+                }
+                const groups = gj?.data?.viewer?.accounts?.[0]?.aiInferenceAdaptiveGroups;
+                if (!Array.isArray(groups)) return { exact: false };
+                const total = groups.reduce((acc, g) => acc + (Number(g?.sum?.totalNeurons) || 0), 0);
+                return { exact: true, totalNeurons: Math.round(total * 100) / 100 };
+            } catch {
+                return { exact: false };
+            }
+        };
+
+        const buildCfQuotaSnapshot = (accountId, { liveTotal = null, lastCost = null, exhausted = false } = {}) => {
+            const tracked = getTrackedCfNeurons(accountId);
+            const isLive = typeof liveTotal === 'number' && Number.isFinite(liveTotal);
+            const used = exhausted
+                ? CF_DAILY_FREE_NEURONS
+                : Math.round(Math.max(tracked, isLive ? liveTotal : 0) * 10) / 10;
+            const remaining = Math.max(0, Math.round((CF_DAILY_FREE_NEURONS - used) * 10) / 10);
+            return {
+                dailyLimit: CF_DAILY_FREE_NEURONS,
+                used,
+                remaining,
+                source: isLive ? 'cloudflare_live' : 'estimated',
+                dateUtc: getUtcDateString(),
+                lastCost,
+                exhausted: exhausted || remaining <= 0
+            };
+        };
+
         const extractCfError = (json, fallback) => {
             if (!json) return fallback;
             if (Array.isArray(json.errors) && json.errors.length) {
@@ -6746,6 +6851,14 @@ const server = http.createServer((req, res) => {
                     });
                 }
 
+                const liveUsage = await fetchCfGraphqlTodayNeurons(resolvedAccountId, token);
+                if (liveUsage.exact && liveUsage.totalNeurons > getTrackedCfNeurons(resolvedAccountId)) {
+                    recordTrackedCfNeurons(resolvedAccountId, 0, { setExact: liveUsage.totalNeurons });
+                }
+                const quota = buildCfQuotaSnapshot(resolvedAccountId, {
+                    liveTotal: liveUsage.exact ? liveUsage.totalNeurons : null
+                });
+
                 return sendCfJson(200, {
                     success: true,
                     connected: true,
@@ -6754,6 +6867,7 @@ const server = http.createServer((req, res) => {
                     detectedAccountId: resolvedAccountId !== accountId ? resolvedAccountId : '',
                     accountIdMasked: `${resolvedAccountId.slice(0, 6)}...${resolvedAccountId.slice(-4)}`,
                     serverConfigured: envHasCreds,
+                    quota,
                     error: ''
                 });
             }).catch((err) => {
@@ -6870,6 +6984,7 @@ const server = http.createServer((req, res) => {
                 const cfResp = await fetch(endpoint, fetchOpts);
                 const cfContentType = String(cfResp.headers.get('content-type') || '').toLowerCase();
                 let dataUrl = '';
+                let reportedNeurons = null;
 
                 if (cfResp.ok && cfContentType.startsWith('image/')) {
                     const buf = Buffer.from(await cfResp.arrayBuffer());
@@ -6878,10 +6993,25 @@ const server = http.createServer((req, res) => {
                 } else {
                     const cfJson = await cfResp.json().catch(() => null);
                     if (!cfResp.ok || !cfJson || cfJson.success === false) {
+                        const errMsg = extractCfError(cfJson, `Cloudflare Workers AI request failed (HTTP ${cfResp.status}).`);
+                        const isQuotaHit = cfResp.status === 429
+                            || (Array.isArray(cfJson?.errors) && cfJson.errors.some(e => Number(e?.code) === 4006))
+                            || /10,?000\s+neurons|free allocation/i.test(errMsg);
+                        let quota = null;
+                        if (isQuotaHit) {
+                            recordTrackedCfNeurons(accountId, 0, { setExact: CF_DAILY_FREE_NEURONS });
+                            quota = buildCfQuotaSnapshot(accountId, { exhausted: true });
+                        }
                         return sendCfJson(cfResp.status || 500, {
                             success: false,
-                            error: extractCfError(cfJson, `Cloudflare Workers AI request failed (HTTP ${cfResp.status}).`)
+                            quotaExhausted: isQuotaHit,
+                            quota,
+                            error: errMsg
                         });
+                    }
+                    const maybeNeurons = Number(cfJson?.result?.usage?.neurons ?? cfJson?.usage?.neurons);
+                    if (Number.isFinite(maybeNeurons) && maybeNeurons > 0) {
+                        reportedNeurons = maybeNeurons;
                     }
                     const b64 = cfJson?.result?.image || cfJson?.image || '';
                     if (!b64 || typeof b64 !== 'string') {
@@ -6895,8 +7025,22 @@ const server = http.createServer((req, res) => {
                     }
                 }
 
+                const usedSteps = modelMeta.supportsSteps ? (parseInt(body.steps, 10) || (requestedModel.includes('schnell') ? 4 : 25)) : 4;
+                const costNeurons = reportedNeurons !== null
+                    ? reportedNeurons
+                    : estimateCfFluxNeurons(requestedModel, width, height, usedSteps, modelMeta.supportsRefs ? allRefs.length : 0);
+                recordTrackedCfNeurons(accountId, costNeurons);
+                const liveAfter = await fetchCfGraphqlTodayNeurons(accountId, token);
+                if (liveAfter.exact && liveAfter.totalNeurons > getTrackedCfNeurons(accountId)) {
+                    recordTrackedCfNeurons(accountId, 0, { setExact: liveAfter.totalNeurons });
+                }
+                const quota = buildCfQuotaSnapshot(accountId, {
+                    liveTotal: liveAfter.exact ? liveAfter.totalNeurons : null,
+                    lastCost: costNeurons
+                });
+
                 const elapsedMs = Date.now() - startedAt;
-                console.log(`[Cloudflare AI] Completed ${requestedModel} in ${(elapsedMs / 1000).toFixed(1)}s`);
+                console.log(`[Cloudflare AI] Completed ${requestedModel} in ${(elapsedMs / 1000).toFixed(1)}s (~${costNeurons} Neurons, ${quota.remaining}/${quota.dailyLimit} left)`);
 
                 return sendCfJson(200, {
                     success: true,
@@ -6915,7 +7059,8 @@ const server = http.createServer((req, res) => {
                     effectiveWorkflow,
                     workflowNotice,
                     model: requestedModel.split('/').pop(),
-                    elapsedMs
+                    elapsedMs,
+                    quota
                 });
             }).catch((err) => {
                 sendCfJson(err.statusCode || 500, { success: false, error: err.message || 'Cloudflare Workers AI generation failed' });

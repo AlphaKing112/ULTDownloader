@@ -7299,13 +7299,170 @@ document.addEventListener('DOMContentLoaded', () => {
         return { ok: resp.ok, status: resp.status, data: parsed, rawText };
     }
 
+    const CF_DAILY_FREE_LIMIT = 10000;
+    let cfNeuronsState = {
+        dateUtc: new Date().toISOString().slice(0, 10),
+        used: 0,
+        source: 'estimated' // 'estimated' | 'cloudflare_live'
+    };
+
+    function getUtcDateKey() {
+        return new Date().toISOString().slice(0, 10);
+    }
+
+    function loadLocalCfNeuronsState() {
+        const today = getUtcDateKey();
+        try {
+            const raw = localStorage.getItem('ult_cf_neurons_utc');
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && parsed.dateUtc === today && Number.isFinite(Number(parsed.used))) {
+                    cfNeuronsState = {
+                        dateUtc: today,
+                        used: Math.max(0, Number(parsed.used)),
+                        source: parsed.source === 'cloudflare_live' ? 'cloudflare_live' : 'estimated'
+                    };
+                    return;
+                }
+            }
+        } catch (e) {}
+        cfNeuronsState = { dateUtc: today, used: 0, source: 'estimated' };
+    }
+
+    function saveLocalCfNeuronsState() {
+        try {
+            localStorage.setItem('ult_cf_neurons_utc', JSON.stringify(cfNeuronsState));
+        } catch (e) {}
+    }
+
+    function syncCfQuotaFromServer(quota) {
+        if (!quota || typeof quota !== 'object') return;
+        const today = getUtcDateKey();
+        if (cfNeuronsState.dateUtc !== today) {
+            cfNeuronsState = { dateUtc: today, used: 0, source: 'estimated' };
+        }
+        const serverUsed = Number(quota.used);
+        if (Number.isFinite(serverUsed)) {
+            if (quota.exhausted) {
+                cfNeuronsState.used = CF_DAILY_FREE_LIMIT;
+            } else if (quota.source === 'cloudflare_live') {
+                cfNeuronsState.used = Math.max(serverUsed, cfNeuronsState.used);
+                cfNeuronsState.source = 'cloudflare_live';
+            } else {
+                cfNeuronsState.used = Math.max(serverUsed, cfNeuronsState.used);
+            }
+        }
+        saveLocalCfNeuronsState();
+        renderCloudflareNeuronsMeter();
+    }
+
+    function estimateNextCfGenerationNeurons() {
+        const { model } = getCloudflareConfig();
+        const { width, height } = computeAiOutputDimensions();
+        const wf = document.getElementById('ai-img-workflow')?.value || 'auto';
+        const refCount = (wf !== 'txt2img') ? Math.min(4, aiReferences.length) : 0;
+        const stepsVal = (document.getElementById('ai-img-steps')?.value || '').trim();
+        const mp = Math.max(1, (width * height) / (1024 * 1024));
+        const outTiles = Math.max(1, Math.ceil((width * height) / (512 * 512)));
+        const refMp = refCount * 0.25;
+
+        if (model === '@cf/black-forest-labs/flux-2-klein-4b') {
+            return Math.round(mp * 104.2 + refMp * 21.45);
+        }
+        if (model === '@cf/black-forest-labs/flux-2-klein-9b') {
+            return Math.round(1363.64 + Math.max(0, mp - 1) * 181.82 + refMp * 181.82);
+        }
+        if (model === '@cf/black-forest-labs/flux-2-dev') {
+            const st = Math.max(1, parseInt(stepsVal, 10) || 25);
+            return Math.round(((outTiles * 37.5) + (refCount * 18.75)) * st);
+        }
+        if (model === '@cf/black-forest-labs/flux-1-schnell') {
+            const st = Math.max(1, parseInt(stepsVal, 10) || 4);
+            return Math.round(outTiles * 4.8 + st * 9.6);
+        }
+        return 110;
+    }
+
+    function formatUtcResetCountdown() {
+        const now = new Date();
+        const nextUtcMidnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0);
+        const diffMin = Math.max(1, Math.floor((nextUtcMidnight - now.getTime()) / 60000));
+        const hrs = Math.floor(diffMin / 60);
+        const mins = diffMin % 60;
+        return `Resets in ${hrs}h ${mins}m`;
+    }
+
+    function renderCloudflareNeuronsMeter() {
+        const meter = document.getElementById('cf-neurons-meter');
+        const remEl = document.getElementById('cf-neurons-remaining-text');
+        const pillEl = document.getElementById('cf-neurons-source-pill');
+        const fillEl = document.getElementById('cf-neurons-bar-fill');
+        const imgsEl = document.getElementById('cf-neurons-imgs-left');
+        const resetEl = document.getElementById('cf-neurons-reset-timer');
+        if (!meter || !remEl || !fillEl) return;
+
+        const today = getUtcDateKey();
+        if (cfNeuronsState.dateUtc !== today) {
+            cfNeuronsState = { dateUtc: today, used: 0, source: 'estimated' };
+            saveLocalCfNeuronsState();
+        }
+
+        const remaining = Math.max(0, Math.round(CF_DAILY_FREE_LIMIT - cfNeuronsState.used));
+        const pctLeft = Math.max(0, Math.min(100, (remaining / CF_DAILY_FREE_LIMIT) * 100));
+        const nextCost = Math.max(1, estimateNextCfGenerationNeurons());
+        const estImgsLeft = Math.floor(remaining / nextCost);
+
+        meter.classList.remove('warn', 'danger');
+        if (pctLeft <= 12) meter.classList.add('danger');
+        else if (pctLeft <= 35) meter.classList.add('warn');
+
+        remEl.textContent = `${remaining.toLocaleString()} / ${CF_DAILY_FREE_LIMIT.toLocaleString()}`;
+        fillEl.style.width = `${pctLeft.toFixed(1)}%`;
+
+        if (pillEl) {
+            const isLive = cfNeuronsState.source === 'cloudflare_live';
+            pillEl.textContent = isLive ? 'Live CF' : 'Tracked';
+            pillEl.classList.toggle('live', isLive);
+        }
+        if (imgsEl) {
+            imgsEl.textContent = remaining <= 0
+                ? 'Daily free limit reached · Switch to Unsloth PC'
+                : `~${estImgsLeft} imgs left · Next: ~${nextCost.toLocaleString()} Neurons`;
+        }
+        if (resetEl) {
+            resetEl.textContent = formatUtcResetCountdown();
+        }
+    }
+
+    window.openCloudflareUsageDashboard = function() {
+        const { accountId } = getCloudflareConfig();
+        const url = /^[a-f0-9]{32}$/i.test(accountId)
+            ? `https://dash.cloudflare.com/${accountId}/ai/workers-ai`
+            : 'https://dash.cloudflare.com/';
+        window.open(url, '_blank', 'noopener');
+    };
+
+    window.resetLocalCfNeuronCounter = function() {
+        cfNeuronsState = { dateUtc: getUtcDateKey(), used: 0, source: 'estimated' };
+        saveLocalCfNeuronsState();
+        renderCloudflareNeuronsMeter();
+        logToConsole('[Cloudflare AI] Reset local browser Neuron counter for today (UTC).', 'info');
+        window.checkCloudflareAiStatus(false);
+    };
+
+    setInterval(() => {
+        if (aiImageProvider === 'cloudflare') {
+            renderCloudflareNeuronsMeter();
+        }
+    }, 60000);
+
     function getCloudflareConfig() {
         const accEl = document.getElementById('cf-account-id-input');
         const tokEl = document.getElementById('cf-api-token-input');
         const modelEl = document.getElementById('cf-ai-model');
         const accountId = (accEl?.value.trim() || localStorage.getItem('ult_cf_account_id') || '').trim();
         const apiToken = (tokEl?.value.trim() || localStorage.getItem('ult_cf_api_token') || '').replace(/^bearer\s+/i, '').trim();
-        const model = modelEl?.value || localStorage.getItem('ult_cf_model') || '@cf/black-forest-labs/flux-2-klein-9b';
+        const model = modelEl?.value || localStorage.getItem('ult_cf_model') || '@cf/black-forest-labs/flux-2-klein-4b';
         return { accountId, apiToken, model };
     }
 
@@ -7382,6 +7539,7 @@ document.addEventListener('DOMContentLoaded', () => {
             subEl.textContent = '10,000 free Neurons/day · Paste Account ID + Token';
             if (aiImageProvider === 'cloudflare' && stagePill) stagePill.textContent = 'Cloudflare Setup';
         }
+        renderCloudflareNeuronsMeter();
     }
 
     window.checkCloudflareAiStatus = async function(explicit = false) {
@@ -7411,6 +7569,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 const accEl = document.getElementById('cf-account-id-input');
                 if (accEl && !accEl.value.trim()) accEl.value = data.detectedAccountId;
                 try { localStorage.setItem('ult_cf_account_id', data.detectedAccountId); } catch (e) {}
+            }
+            if (data?.quota) {
+                syncCfQuotaFromServer(data.quota);
             }
             renderCloudflareStatusUI();
             if (aiImageProvider === 'cloudflare' && activeTabId === 'tab-ai-image') {
@@ -7898,6 +8059,7 @@ document.addEventListener('DOMContentLoaded', () => {
             renderCloudflareStatusUI();
             const modVal = document.getElementById('cf-ai-model')?.value;
             if (modVal) { try { localStorage.setItem('ult_cf_model', modVal); } catch (e) {} }
+            renderCloudflareNeuronsMeter();
         }
         updateActionBtnForTab();
         updateGeneratedCommand();
@@ -7972,6 +8134,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         window.__aiReferences = aiReferences;
         renderAiReferencePane();
+        if (aiImageProvider === 'cloudflare') renderCloudflareNeuronsMeter();
         updateActionBtnForTab();
         updateGeneratedCommand();
         logToConsole(`[AI Image Studio] Loaded reference image (${entry.width}×${entry.height}, total refs: ${aiReferences.length}).`, 'success');
@@ -8037,6 +8200,7 @@ document.addEventListener('DOMContentLoaded', () => {
         aiReferences.splice(idx, 1);
         window.__aiReferences = aiReferences;
         renderAiReferencePane();
+        if (aiImageProvider === 'cloudflare') renderCloudflareNeuronsMeter();
         updateActionBtnForTab();
         updateGeneratedCommand();
     };
@@ -8045,6 +8209,7 @@ document.addEventListener('DOMContentLoaded', () => {
         aiReferences = [];
         window.__aiReferences = aiReferences;
         renderAiReferencePane();
+        if (aiImageProvider === 'cloudflare') renderCloudflareNeuronsMeter();
         updateActionBtnForTab();
         updateGeneratedCommand();
     };
@@ -8276,6 +8441,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 `<span class="ai-meta-chip">Mode: ${escapeHtml(item.workflow || 'reference')}</span>`,
                 item.seed !== null && item.seed !== undefined ? `<span class="ai-meta-chip">Seed: ${item.seed}</span>` : '',
                 item.steps ? `<span class="ai-meta-chip">${item.steps} steps</span>` : '',
+                item.neuronsUsed ? `<span class="ai-meta-chip">~${Math.round(item.neuronsUsed).toLocaleString()} Neurons</span>` : '',
                 item.elapsedMs ? `<span class="ai-meta-chip">${(item.elapsedMs / 1000).toFixed(1)}s</span>` : ''
             ].filter(Boolean);
             metaEl.innerHTML = chips.join('');
@@ -8485,6 +8651,9 @@ document.addEventListener('DOMContentLoaded', () => {
             });
 
             const data = await res.json();
+            if (data?.quota) {
+                syncCfQuotaFromServer(data.quota);
+            }
             if (!res.ok || !data || !data.success || !Array.isArray(data.images) || !data.images.length) {
                 if (res.status === 400 || res.status === 401 || res.status === 403) {
                     window.toggleCloudflareSettings(true);
@@ -8493,13 +8662,21 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             clearInterval(simTimer);
+            const spentNeurons = data?.quota?.lastCost || estimateNextCfGenerationNeurons();
+            if (!data?.quota) {
+                cfNeuronsState.used = Math.min(CF_DAILY_FREE_LIMIT, cfNeuronsState.used + spentNeurons);
+                saveLocalCfNeuronsState();
+                renderCloudflareNeuronsMeter();
+            }
+
             if (progBar) progBar.style.width = '100%';
             if (progPct) progPct.textContent = '100%';
-            if (progLbl) progLbl.innerHTML = `<i class="fa-solid fa-check" style="color:#10b981;"></i> Generated via Cloudflare (${escapeHtml(shortModel)}) in ${(data.elapsedMs / 1000).toFixed(1)}s!`;
+            if (progLbl) progLbl.innerHTML = `<i class="fa-solid fa-check" style="color:#10b981;"></i> Generated via Cloudflare (${escapeHtml(shortModel)}) in ${(data.elapsedMs / 1000).toFixed(1)}s (~${Math.round(spentNeurons)} Neurons)!`;
 
             const entry = {
                 ...data.images[0],
                 elapsedMs: data.elapsedMs,
+                neuronsUsed: spentNeurons,
                 refDataUrl: rawPrimarySnapshot
             };
             aiHistory.unshift(entry);
@@ -8931,7 +9108,17 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
+    document.getElementById('ai-img-size')?.addEventListener('change', () => {
+        if (aiImageProvider === 'cloudflare') renderCloudflareNeuronsMeter();
+    });
+
+    document.getElementById('ai-img-steps')?.addEventListener('input', () => {
+        if (aiImageProvider === 'cloudflare') renderCloudflareNeuronsMeter();
+    });
+
     restoreUnslothSavedConfig();
+    loadLocalCfNeuronsState();
+    renderCloudflareNeuronsMeter();
     window.updateAiStrengthLabel();
 
     checkBackendHealth().then(() => {
