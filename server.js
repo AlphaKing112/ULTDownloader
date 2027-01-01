@@ -3332,8 +3332,8 @@ const server = http.createServer((req, res) => {
             rule = { key: 'api_browse', max: isTrusted ? 240 : 60, windowMs: 60000 };
         } else if (pathname === '/api/unsloth/progress' || pathname === '/api/unsloth/status') {
             rule = { key: 'api_unsloth_poll', max: isTrusted ? 360 : 90, windowMs: 60000 };
-        } else if (pathname === '/api/unsloth/generate') {
-            rule = { key: 'api_unsloth_gen', max: isTrusted ? 40 : 6, windowMs: 60000 };
+        } else if (pathname === '/api/unsloth/generate' || pathname === '/api/cloudflare-ai/generate') {
+            rule = { key: 'api_unsloth_gen', max: isTrusted ? 40 : 12, windowMs: 60000 };
         } else if (pathname === '/api/upload-cookies') {
             rule = { key: 'api_cookies', max: 10, windowMs: 60000 };
         }
@@ -3377,6 +3377,7 @@ const server = http.createServer((req, res) => {
                 uptime: process.uptime(),
                 isCloud: IS_CLOUD,
                 unslothConfigured: Boolean(String(process.env.UNSLOTH_URL || '').trim()),
+                cloudflareConfigured: Boolean(String(process.env.CLOUDFLARE_ACCOUNT_ID || '').trim() && String(process.env.CLOUDFLARE_API_TOKEN || '').trim()),
                 groqConfigured: Boolean(process.env.GROQ_API_KEY),
                 warp: {
                     enabled: warpState.enabled,
@@ -3401,6 +3402,7 @@ const server = http.createServer((req, res) => {
                 uptime: process.uptime(),
                 isCloud: IS_CLOUD,
                 unslothConfigured: Boolean(String(process.env.UNSLOTH_URL || '').trim()),
+                cloudflareConfigured: Boolean(String(process.env.CLOUDFLARE_ACCOUNT_ID || '').trim() && String(process.env.CLOUDFLARE_API_TOKEN || '').trim()),
                 groqConfigured: Boolean(process.env.GROQ_API_KEY),
                 warp: { enabled: warpState.enabled, active: warpState.active, mode: warpState.mode },
                 gpuEncoder: { available: false, codec: 'libx264', label: 'CPU (libx264)', shortLabel: 'CPU x264' }
@@ -6633,6 +6635,295 @@ const server = http.createServer((req, res) => {
         }
 
         return sendJson(404, { success: false, error: 'Unknown Unsloth proxy endpoint' });
+    }
+
+    // --- Cloudflare Workers AI (24/7 Cloud FLUX.2 Multi-Reference & Edit Proxy) ---
+    if (pathname.startsWith('/api/cloudflare-ai/') && req.method === 'POST') {
+        const ALLOWED_CF_IMAGE_MODELS = new Map([
+            ['@cf/black-forest-labs/flux-2-klein-9b', { label: 'FLUX.2 Klein 9B (Best Quality · 4-step)', supportsSteps: false, supportsRefs: true, multipart: true }],
+            ['@cf/black-forest-labs/flux-2-klein-4b', { label: 'FLUX.2 Klein 4B (Fastest · Low Neurons)', supportsSteps: false, supportsRefs: true, multipart: true }],
+            ['@cf/black-forest-labs/flux-2-dev', { label: 'FLUX.2 Dev (High Detail · Multi-Step)', supportsSteps: true, supportsRefs: true, multipart: true }],
+            ['@cf/black-forest-labs/flux-1-schnell', { label: 'FLUX.1 Schnell (Text Only · Fast)', supportsSteps: true, supportsRefs: false, multipart: false }]
+        ]);
+
+        const sendCfJson = (statusCode, payload) => {
+            res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(payload));
+        };
+
+        const resolveCfCredentials = (body) => {
+            const rawToken = String(req.headers['x-cf-token'] || body?.apiToken || process.env.CLOUDFLARE_API_TOKEN || '').replace(/^bearer\s+/i, '').trim();
+            const rawAccountId = String(body?.accountId || process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+            const envHasCreds = Boolean(String(process.env.CLOUDFLARE_ACCOUNT_ID || '').trim() && String(process.env.CLOUDFLARE_API_TOKEN || '').trim());
+            return { token: rawToken, accountId: rawAccountId, envHasCreds };
+        };
+
+        const detectBase64ImageMime = (b64) => {
+            const head = String(b64 || '').slice(0, 16);
+            if (head.startsWith('iVBOR')) return 'image/png';
+            if (head.startsWith('/9j/')) return 'image/jpeg';
+            if (head.startsWith('UklGR')) return 'image/webp';
+            return 'image/png';
+        };
+
+        const extractCfError = (json, fallback) => {
+            if (!json) return fallback;
+            if (Array.isArray(json.errors) && json.errors.length) {
+                return json.errors.map(e => e?.message || JSON.stringify(e)).join('; ');
+            }
+            if (typeof json.error === 'string') return json.error;
+            if (typeof json.message === 'string') return json.message;
+            return fallback;
+        };
+
+        // 1. POST /api/cloudflare-ai/status
+        if (pathname === '/api/cloudflare-ai/status') {
+            readJsonBody(req, 64 * 1024).then(async (body) => {
+                const { token, accountId, envHasCreds } = resolveCfCredentials(body);
+                if (!token) {
+                    return sendCfJson(200, {
+                        success: true,
+                        connected: false,
+                        tokenValid: false,
+                        hasAccountId: /^[a-f0-9]{32}$/i.test(accountId),
+                        serverConfigured: envHasCreds,
+                        error: 'Enter your Cloudflare Account ID and Workers AI API Token (or set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN in Render Env Vars).'
+                    });
+                }
+
+                let tokenValid = false;
+                let verifyErr = '';
+                try {
+                    const vr = await fetch('https://api.cloudflare.com/client/v4/user/tokens/verify', {
+                        headers: { 'Authorization': `Bearer ${token}` },
+                        signal: AbortSignal.timeout(8000)
+                    });
+                    const vj = await vr.json().catch(() => null);
+                    if (vr.ok && vj?.success && vj?.result?.status === 'active') {
+                        tokenValid = true;
+                    } else {
+                        verifyErr = extractCfError(vj, `Cloudflare token verification failed (HTTP ${vr.status}).`);
+                    }
+                } catch (e) {
+                    verifyErr = `Could not verify Cloudflare token: ${e.message}`;
+                }
+
+                if (!tokenValid) {
+                    return sendCfJson(200, {
+                        success: true,
+                        connected: false,
+                        tokenValid: false,
+                        hasAccountId: /^[a-f0-9]{32}$/i.test(accountId),
+                        serverConfigured: envHasCreds,
+                        error: verifyErr || 'Cloudflare API token is invalid or inactive.'
+                    });
+                }
+
+                let resolvedAccountId = /^[a-f0-9]{32}$/i.test(accountId) ? accountId : '';
+                if (!resolvedAccountId) {
+                    // Best-effort auto-discover Account ID if token includes Account Read permission
+                    try {
+                        const ar = await fetch('https://api.cloudflare.com/client/v4/accounts?per_page=1', {
+                            headers: { 'Authorization': `Bearer ${token}` },
+                            signal: AbortSignal.timeout(6000)
+                        });
+                        const aj = await ar.json().catch(() => null);
+                        const firstId = aj?.result?.[0]?.id || '';
+                        if (/^[a-f0-9]{32}$/i.test(firstId)) {
+                            resolvedAccountId = firstId;
+                        }
+                    } catch {}
+                }
+
+                if (!resolvedAccountId) {
+                    return sendCfJson(200, {
+                        success: true,
+                        connected: false,
+                        tokenValid: true,
+                        hasAccountId: false,
+                        serverConfigured: envHasCreds,
+                        error: 'Token is valid & active! Now paste your 32-character Cloudflare Account ID (found in your Cloudflare dashboard URL: dash.cloudflare.com/<ACCOUNT_ID>/ai/workers-ai).'
+                    });
+                }
+
+                return sendCfJson(200, {
+                    success: true,
+                    connected: true,
+                    tokenValid: true,
+                    hasAccountId: true,
+                    detectedAccountId: resolvedAccountId !== accountId ? resolvedAccountId : '',
+                    accountIdMasked: `${resolvedAccountId.slice(0, 6)}...${resolvedAccountId.slice(-4)}`,
+                    serverConfigured: envHasCreds,
+                    error: ''
+                });
+            }).catch((err) => {
+                sendCfJson(err.statusCode || 400, { success: false, error: err.message || 'Cloudflare status check failed' });
+            });
+            return;
+        }
+
+        // 2. POST /api/cloudflare-ai/generate
+        if (pathname === '/api/cloudflare-ai/generate') {
+            const maxBytes = IS_CLOUD ? 14 * 1024 * 1024 : 30 * 1024 * 1024;
+            readJsonBody(req, maxBytes).then(async (body) => {
+                const { token, accountId } = resolveCfCredentials(body);
+                if (!token) {
+                    return sendCfJson(401, { success: false, error: 'Cloudflare Workers AI API Token is required.' });
+                }
+                if (!/^[a-f0-9]{32}$/i.test(accountId)) {
+                    return sendCfJson(400, { success: false, error: 'Valid 32-character Cloudflare Account ID is required (find it in your Cloudflare dashboard URL: dash.cloudflare.com/<ACCOUNT_ID>/ai/workers-ai).' });
+                }
+
+                const prompt = String(body.prompt || '').trim();
+                if (!prompt) {
+                    return sendCfJson(400, { success: false, error: 'Please describe what you want to generate.' });
+                }
+
+                const requestedModel = String(body.model || '@cf/black-forest-labs/flux-2-klein-9b').trim();
+                const modelMeta = ALLOWED_CF_IMAGE_MODELS.get(requestedModel);
+                if (!modelMeta) {
+                    return sendCfJson(400, { success: false, error: 'Unsupported Cloudflare Workers AI image model selected.' });
+                }
+
+                const clampDim = (val, fallback) => {
+                    const n = parseInt(val, 10);
+                    if (!Number.isFinite(n) || n < 256) return fallback;
+                    const clamped = Math.min(1280, Math.max(256, n));
+                    return Math.round(clamped / 16) * 16;
+                };
+                const width = clampDim(body.width, 1024);
+                const height = clampDim(body.height, 1024);
+                const workflow = String(body.workflow || 'auto').toLowerCase();
+
+                const validDataUrl = (s) => typeof s === 'string' && /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(s.trim());
+                const allRefs = [];
+                if (workflow !== 'txt2img') {
+                    if (validDataUrl(body.initImage)) allRefs.push(body.initImage.trim());
+                    if (Array.isArray(body.referenceImages)) {
+                        for (const r of body.referenceImages) {
+                            if (validDataUrl(r) && allRefs.length < 4) allRefs.push(r.trim());
+                        }
+                    }
+                }
+
+                const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${requestedModel}`;
+                const startedAt = Date.now();
+                let workflowNotice = '';
+                let effectiveWorkflow = allRefs.length > 0 && modelMeta.supportsRefs ? (workflow === 'edit' ? 'edit' : 'reference') : 'txt2img';
+                if (allRefs.length > 0 && !modelMeta.supportsRefs) {
+                    workflowNotice = `${requestedModel} is text-to-image only — switch to FLUX.2 Klein 9B, Klein 4B, or FLUX.2 Dev to use reference images.`;
+                }
+
+                console.log(`[Cloudflare AI] Starting ${requestedModel} (${width}x${height}, refs=${modelMeta.supportsRefs ? allRefs.length : 0})`);
+
+                let fetchOpts;
+                if (modelMeta.multipart) {
+                    const form = new FormData();
+                    form.append('prompt', prompt);
+                    form.append('width', String(width));
+                    form.append('height', String(height));
+
+                    if (modelMeta.supportsSteps && body.steps !== null && body.steps !== undefined && String(body.steps).trim() !== '') {
+                        const st = Math.min(50, Math.max(1, parseInt(body.steps, 10) || 25));
+                        form.append('steps', String(st));
+                    }
+                    if (body.seed !== null && body.seed !== undefined && String(body.seed).trim() !== '') {
+                        const sd = parseInt(body.seed, 10);
+                        if (Number.isFinite(sd) && sd >= 0) {
+                            form.append('seed', String(sd));
+                        }
+                    }
+
+                    if (modelMeta.supportsRefs) {
+                        for (let i = 0; i < allRefs.length && i < 4; i++) {
+                            const match = allRefs[i].match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i);
+                            if (!match) continue;
+                            const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+                            const ext = mime.includes('png') ? 'png' : (mime.includes('webp') ? 'webp' : 'jpg');
+                            const buf = Buffer.from(match[2], 'base64');
+                            form.append(`input_image_${i}`, new Blob([buf], { type: mime }), `ref_${i}.${ext}`);
+                        }
+                    }
+
+                    fetchOpts = {
+                        method: 'POST',
+                        headers: { 'Authorization': `Bearer ${token}` },
+                        body: form,
+                        signal: AbortSignal.timeout(120000)
+                    };
+                } else {
+                    const payload = { prompt };
+                    if (body.steps !== null && body.steps !== undefined && String(body.steps).trim() !== '') {
+                        payload.num_steps = Math.min(8, Math.max(1, parseInt(body.steps, 10) || 4));
+                    }
+                    fetchOpts = {
+                        method: 'POST',
+                        headers: {
+                            'Authorization': `Bearer ${token}`,
+                            'Content-Type': 'application/json'
+                        },
+                        body: JSON.stringify(payload),
+                        signal: AbortSignal.timeout(90000)
+                    };
+                }
+
+                const cfResp = await fetch(endpoint, fetchOpts);
+                const cfContentType = String(cfResp.headers.get('content-type') || '').toLowerCase();
+                let dataUrl = '';
+
+                if (cfResp.ok && cfContentType.startsWith('image/')) {
+                    const buf = Buffer.from(await cfResp.arrayBuffer());
+                    const mime = cfContentType.split(';')[0].trim();
+                    dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+                } else {
+                    const cfJson = await cfResp.json().catch(() => null);
+                    if (!cfResp.ok || !cfJson || cfJson.success === false) {
+                        return sendCfJson(cfResp.status || 500, {
+                            success: false,
+                            error: extractCfError(cfJson, `Cloudflare Workers AI request failed (HTTP ${cfResp.status}).`)
+                        });
+                    }
+                    const b64 = cfJson?.result?.image || cfJson?.image || '';
+                    if (!b64 || typeof b64 !== 'string') {
+                        return sendCfJson(500, { success: false, error: 'Cloudflare Workers AI returned no image data.' });
+                    }
+                    if (b64.startsWith('data:image/')) {
+                        dataUrl = b64;
+                    } else {
+                        const mime = detectBase64ImageMime(b64);
+                        dataUrl = `data:${mime};base64,${b64}`;
+                    }
+                }
+
+                const elapsedMs = Date.now() - startedAt;
+                console.log(`[Cloudflare AI] Completed ${requestedModel} in ${(elapsedMs / 1000).toFixed(1)}s`);
+
+                return sendCfJson(200, {
+                    success: true,
+                    images: [{
+                        id: `cf_${Date.now()}`,
+                        dataUrl,
+                        width,
+                        height,
+                        seed: body.seed != null && parseInt(body.seed, 10) >= 0 ? parseInt(body.seed, 10) : null,
+                        steps: modelMeta.supportsSteps ? (parseInt(body.steps, 10) || null) : 4,
+                        guidance: null,
+                        model: requestedModel.split('/').pop(),
+                        workflow: effectiveWorkflow,
+                        prompt
+                    }],
+                    effectiveWorkflow,
+                    workflowNotice,
+                    model: requestedModel.split('/').pop(),
+                    elapsedMs
+                });
+            }).catch((err) => {
+                sendCfJson(err.statusCode || 500, { success: false, error: err.message || 'Cloudflare Workers AI generation failed' });
+            });
+            return;
+        }
+
+        return sendCfJson(404, { success: false, error: 'Unknown Cloudflare AI endpoint' });
     }
 
     // Serve Static Files (strict allowlist + in-memory gzip & ETag cache; never serves cookies.txt, server.js, .env, .git, etc.)

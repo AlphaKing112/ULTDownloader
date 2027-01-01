@@ -5461,6 +5461,63 @@ html.live-snap-cursor-hidden * {
     display: none;
 }
 
+/* Inspector: AI Provider Switcher (Unsloth PC vs Cloudflare 24/7 Cloud) */
+.ai-provider-switcher {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px;
+    padding: 4px;
+    margin-bottom: 12px;
+    border-radius: 11px;
+    background: rgba(9, 11, 20, 0.9);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.ai-provider-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 8px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    white-space: nowrap;
+    transition: all 0.18s ease;
+}
+
+.ai-provider-btn:hover:not(.active) {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.ai-provider-btn.active {
+    background: var(--accent-gradient);
+    color: #ffffff;
+    box-shadow: 0 3px 12px rgba(124, 58, 237, 0.35);
+}
+
+.ai-provider-btn[data-provider="cloudflare"].active {
+    background: linear-gradient(135deg, #f97316 0%, #ea580c 100%);
+    box-shadow: 0 3px 12px rgba(249, 115, 22, 0.35);
+}
+
+.unsloth-conn-card.hidden {
+    display: none;
+}
+
+.cf-conn-card {
+    border-color: rgba(249, 115, 22, 0.38);
+}
+
+.cf-conn-card.connected {
+    border-color: rgba(16, 185, 129, 0.45);
+}
+
 /* Inspector: Unsloth Connection Status Card */
 .unsloth-conn-card {
     background: linear-gradient(160deg, rgba(20, 23, 38, 0.94), rgba(12, 14, 24, 0.96));

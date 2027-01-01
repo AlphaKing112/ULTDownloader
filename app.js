@@ -181,10 +181,12 @@ document.addEventListener('DOMContentLoaded', () => {
         } else if (activeTabId === 'tab-ai-image') {
             const wf = document.getElementById('ai-img-workflow')?.value || 'auto';
             const hasRef = Array.isArray(window.__aiReferences) && window.__aiReferences.length > 0;
-            if (!hasRef || wf === 'txt2img') btnLabel = 'Generate Image (Text Only)';
-            else if (wf === 'edit') btnLabel = 'Edit Reference Image';
-            else if (wf === 'img2img') btnLabel = 'Redraw Reference Image';
-            else btnLabel = 'Generate From Reference';
+            const isCf = window.__aiImageProvider === 'cloudflare';
+            const suffix = isCf ? ' (Cloudflare)' : '';
+            if (!hasRef || wf === 'txt2img') btnLabel = `Generate Image${suffix}`;
+            else if (wf === 'edit') btnLabel = `Edit Reference Image${suffix}`;
+            else if (wf === 'img2img' && !isCf) btnLabel = 'Redraw Reference Image';
+            else btnLabel = `Generate From Reference${suffix}`;
         }
         actionBtn.querySelector('span').textContent = btnLabel;
     }
@@ -2070,12 +2072,18 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             case 'tab-ai-image': {
-                const baseUrl = (document.getElementById('unsloth-url-input')?.value.trim() || 'http://127.0.0.1:8888').replace(/\/+$/, '');
                 const prompt = (document.getElementById('ai-img-prompt')?.value.trim() || '<YOUR_PROMPT>').replace(/"/g, '\\"');
-                const wf = document.getElementById('ai-img-workflow')?.value || 'auto';
                 const size = document.getElementById('ai-img-size')?.value || 'match';
                 const refCount = Array.isArray(window.__aiReferences) ? window.__aiReferences.length : 0;
-                cmd = `curl -X POST "${baseUrl}/api/inference/images/generate" -H "Authorization: Bearer <UNSLOTH_KEY>" -H "Content-Type: application/json" -d '{"prompt":"${prompt}","workflow":"${wf}","size":"${size}","reference_images":${refCount}}'`;
+                if (window.__aiImageProvider === 'cloudflare') {
+                    const cfModel = document.getElementById('cf-ai-model')?.value || '@cf/black-forest-labs/flux-2-klein-9b';
+                    const cfAcc = document.getElementById('cf-account-id-input')?.value.trim() || '<ACCOUNT_ID>';
+                    cmd = `curl -X POST "https://api.cloudflare.com/client/v4/accounts/${cfAcc}/ai/run/${cfModel}" -H "Authorization: Bearer <CF_TOKEN>" -F 'prompt=${prompt}' -F 'size=${size}' # refs=${refCount}`;
+                } else {
+                    const baseUrl = (document.getElementById('unsloth-url-input')?.value.trim() || 'http://127.0.0.1:8888').replace(/\/+$/, '');
+                    const wf = document.getElementById('ai-img-workflow')?.value || 'auto';
+                    cmd = `curl -X POST "${baseUrl}/api/inference/images/generate" -H "Authorization: Bearer <UNSLOTH_KEY>" -H "Content-Type: application/json" -d '{"prompt":"${prompt}","workflow":"${wf}","size":"${size}","reference_images":${refCount}}'`;
+                }
                 break;
             }
         }
@@ -7156,6 +7164,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- Backend Health Check ---
     let serverIsCloud = false;
     let serverUnslothEnvConfigured = false;
+    let serverCloudflareEnvConfigured = false;
 
     async function checkBackendHealth() {
         try {
@@ -7165,6 +7174,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 isServerConnected = true;
                 serverIsCloud = Boolean(data && data.isCloud);
                 serverUnslothEnvConfigured = Boolean(data && data.unslothConfigured);
+                serverCloudflareEnvConfigured = Boolean(data && data.cloudflareConfigured);
                 backendStatusIndicator.className = 'status-indicator online';
                 backendStatusText.textContent = 'Backend Online';
                 if (data && data.gpuEncoder) {
@@ -7187,9 +7197,20 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // =========================================================================
-    // AI IMAGE STUDIO (Local Unsloth Reference & Image Editing Engine)
+    // AI IMAGE STUDIO (Local Unsloth & 24/7 Cloudflare Workers AI FLUX.2)
     // =========================================================================
     const AI_REF_MAX_COUNT = 4;
+    let aiImageProvider = 'unsloth'; // 'unsloth' | 'cloudflare'
+    window.__aiImageProvider = aiImageProvider;
+    let cfStatusState = {
+        checked: false,
+        connected: false,
+        tokenValid: false,
+        hasAccountId: false,
+        accountIdMasked: '',
+        serverConfigured: false,
+        error: ''
+    };
     let aiReferences = []; // [{ id, dataUrl, width, height, label }]
     window.__aiReferences = aiReferences;
     let aiHistory = []; // [{ id, dataUrl, width, height, seed, steps, guidance, model, workflow, prompt, elapsedMs, refDataUrl }]
@@ -7278,6 +7299,16 @@ document.addEventListener('DOMContentLoaded', () => {
         return { ok: resp.ok, status: resp.status, data: parsed, rawText };
     }
 
+    function getCloudflareConfig() {
+        const accEl = document.getElementById('cf-account-id-input');
+        const tokEl = document.getElementById('cf-api-token-input');
+        const modelEl = document.getElementById('cf-ai-model');
+        const accountId = (accEl?.value.trim() || localStorage.getItem('ult_cf_account_id') || '').trim();
+        const apiToken = (tokEl?.value.trim() || localStorage.getItem('ult_cf_api_token') || '').replace(/^bearer\s+/i, '').trim();
+        const model = modelEl?.value || localStorage.getItem('ult_cf_model') || '@cf/black-forest-labs/flux-2-klein-9b';
+        return { accountId, apiToken, model };
+    }
+
     function restoreUnslothSavedConfig() {
         try {
             const savedUrl = localStorage.getItem('ult_unsloth_url');
@@ -7286,8 +7317,162 @@ document.addEventListener('DOMContentLoaded', () => {
             const keyEl = document.getElementById('unsloth-apikey-input');
             if (savedUrl && urlEl) urlEl.value = savedUrl;
             if (savedKey && keyEl) keyEl.value = savedKey;
+
+            const savedCfAcc = localStorage.getItem('ult_cf_account_id');
+            const savedCfTok = localStorage.getItem('ult_cf_api_token');
+            const savedCfModel = localStorage.getItem('ult_cf_model');
+            const accEl = document.getElementById('cf-account-id-input');
+            const tokEl = document.getElementById('cf-api-token-input');
+            const modEl = document.getElementById('cf-ai-model');
+            if (savedCfAcc && accEl) accEl.value = savedCfAcc;
+            if (savedCfTok && tokEl) tokEl.value = savedCfTok;
+            if (savedCfModel && modEl) modEl.value = savedCfModel;
+
+            const savedProv = localStorage.getItem('ult_ai_provider');
+            if (savedProv === 'cloudflare' || savedProv === 'unsloth') {
+                aiImageProvider = savedProv;
+                window.__aiImageProvider = savedProv;
+            }
         } catch (e) {}
     }
+
+    window.toggleCloudflareSettings = function(forceOpen = null) {
+        const drawer = document.getElementById('cf-settings-drawer');
+        if (!drawer) return;
+        if (forceOpen === true) drawer.classList.remove('hidden');
+        else if (forceOpen === false) drawer.classList.add('hidden');
+        else drawer.classList.toggle('hidden');
+    };
+
+    function renderCloudflareStatusUI() {
+        const card = document.getElementById('cf-ai-conn-card');
+        const dot = document.getElementById('cf-status-dot');
+        const titleEl = document.getElementById('cf-status-title');
+        const subEl = document.getElementById('cf-status-sub');
+        const stagePill = document.getElementById('ai-stage-model-pill');
+        const navDot = document.getElementById('nav-unsloth-dot');
+        if (!card || !dot || !titleEl || !subEl) return;
+
+        card.classList.remove('connected', 'auth-needed', 'offline');
+        dot.classList.remove('checking', 'online', 'warn', 'offline');
+        const { model } = getCloudflareConfig();
+        const shortModel = model.split('/').pop();
+
+        if (cfStatusState.connected) {
+            card.classList.add('connected');
+            dot.classList.add('online');
+            titleEl.textContent = `Cloudflare AI Ready · ${shortModel}`;
+            subEl.textContent = cfStatusState.serverConfigured && !document.getElementById('cf-api-token-input')?.value.trim()
+                ? '24/7 Cloud (Render Env) · 10k free Neurons/day'
+                : `24/7 Cloud · Account ${cfStatusState.accountIdMasked || 'connected'}`;
+            if (aiImageProvider === 'cloudflare') {
+                if (stagePill) stagePill.textContent = `CF · ${shortModel}`;
+                if (navDot) { navDot.classList.remove('hidden', 'warn'); }
+            }
+        } else if (cfStatusState.tokenValid && !cfStatusState.hasAccountId) {
+            card.classList.add('auth-needed');
+            dot.classList.add('warn');
+            titleEl.textContent = 'Token Valid · Paste Account ID';
+            subEl.textContent = 'Copy 32-char ID from dash.cloudflare.com URL';
+            if (aiImageProvider === 'cloudflare' && stagePill) stagePill.textContent = 'CF · Need Account ID';
+        } else {
+            card.classList.add('auth-needed');
+            dot.classList.add('warn');
+            titleEl.textContent = 'Cloudflare Workers AI (PC Off · 24/7)';
+            subEl.textContent = '10,000 free Neurons/day · Paste Account ID + Token';
+            if (aiImageProvider === 'cloudflare' && stagePill) stagePill.textContent = 'Cloudflare Setup';
+        }
+    }
+
+    window.checkCloudflareAiStatus = async function(explicit = false) {
+        const { accountId, apiToken } = getCloudflareConfig();
+        const refreshBtn = document.getElementById('btn-cf-refresh');
+        if (refreshBtn && explicit) refreshBtn.querySelector('i')?.classList.add('fa-spin');
+        try {
+            const res = await fetch('/api/cloudflare-ai/status', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(apiToken ? { 'x-cf-token': apiToken } : {})
+                },
+                body: JSON.stringify({ accountId })
+            });
+            const data = await res.json();
+            cfStatusState = {
+                checked: true,
+                connected: Boolean(data?.connected),
+                tokenValid: Boolean(data?.tokenValid),
+                hasAccountId: Boolean(data?.hasAccountId),
+                accountIdMasked: data?.accountIdMasked || '',
+                serverConfigured: Boolean(data?.serverConfigured),
+                error: data?.error || ''
+            };
+            if (data?.detectedAccountId) {
+                const accEl = document.getElementById('cf-account-id-input');
+                if (accEl && !accEl.value.trim()) accEl.value = data.detectedAccountId;
+                try { localStorage.setItem('ult_cf_account_id', data.detectedAccountId); } catch (e) {}
+            }
+            renderCloudflareStatusUI();
+            if (aiImageProvider === 'cloudflare' && activeTabId === 'tab-ai-image') {
+                if (cfStatusState.connected) {
+                    if (explicit) window.toggleCloudflareSettings(false);
+                    showAiStageNotice('', 'info');
+                } else {
+                    window.toggleCloudflareSettings(true);
+                    if (explicit && cfStatusState.error) {
+                        showAiStageNotice(escapeHtml(cfStatusState.error), cfStatusState.tokenValid ? 'info' : 'warn');
+                    }
+                }
+            }
+        } catch (err) {
+            if (explicit) showAiStageNotice(`Cloudflare check error: ${escapeHtml(err.message)}`, 'error');
+        } finally {
+            if (refreshBtn) refreshBtn.querySelector('i')?.classList.remove('fa-spin');
+        }
+    };
+
+    window.saveCloudflareCredsAndConnect = async function() {
+        const accVal = (document.getElementById('cf-account-id-input')?.value.trim() || '');
+        const tokVal = (document.getElementById('cf-api-token-input')?.value.trim() || '').replace(/^bearer\s+/i, '').trim();
+        const modVal = document.getElementById('cf-ai-model')?.value || '@cf/black-forest-labs/flux-2-klein-9b';
+        try {
+            if (accVal) localStorage.setItem('ult_cf_account_id', accVal);
+            else localStorage.removeItem('ult_cf_account_id');
+            if (tokVal) localStorage.setItem('ult_cf_api_token', tokVal);
+            else localStorage.removeItem('ult_cf_api_token');
+            localStorage.setItem('ult_cf_model', modVal);
+        } catch (e) {}
+        await window.checkCloudflareAiStatus(true);
+    };
+
+    window.switchAiImageProvider = function(provider) {
+        const next = provider === 'cloudflare' ? 'cloudflare' : 'unsloth';
+        aiImageProvider = next;
+        window.__aiImageProvider = next;
+        try { localStorage.setItem('ult_ai_provider', next); } catch (e) {}
+
+        document.querySelectorAll('.ai-provider-btn').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.provider === next);
+        });
+        document.getElementById('unsloth-conn-card')?.classList.toggle('hidden', next !== 'unsloth');
+        document.getElementById('cf-ai-conn-card')?.classList.toggle('hidden', next !== 'cloudflare');
+
+        if (activeTabId === 'tab-ai-image' && optionBadge) {
+            optionBadge.textContent = next === 'cloudflare' ? 'Cloudflare 24/7' : 'Unsloth Local';
+        }
+        showAiStageNotice('', 'info');
+
+        if (next === 'cloudflare') {
+            renderCloudflareStatusUI();
+            if (!cfStatusState.checked) window.checkCloudflareAiStatus(false);
+            else if (cfStatusState.connected) window.toggleCloudflareSettings(false);
+            else window.toggleCloudflareSettings(true);
+        } else {
+            renderUnslothStatusUI();
+            if (!unslothStatusState.checked) window.checkUnslothStatus(false);
+        }
+        window.updateAiWorkflowControls();
+    };
 
     function showAiStageNotice(message, type = 'warn') {
         const el = document.getElementById('ai-stage-notice');
@@ -7674,9 +7859,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     window.onAiImageTabActivated = function() {
-        if (!unslothStatusState.checked || !unslothStatusState.authenticated) {
-            window.checkUnslothStatus(false);
-        }
+        window.switchAiImageProvider(aiImageProvider);
         window.updateAiWorkflowControls();
         updateActionBtnForTab();
     };
@@ -7706,9 +7889,15 @@ document.addEventListener('DOMContentLoaded', () => {
         const strengthGroup = document.getElementById('ai-strength-group');
         if (strengthGroup) {
             const wfs = unslothStatusState.workflows || [];
-            const usesNativeRefOrEdit = (wf === 'reference' || wf === 'edit') ||
-                (wf === 'auto' && (wfs.includes('reference') || wfs.includes('edit')));
+            const usesNativeRefOrEdit = aiImageProvider === 'cloudflare'
+                || (wf === 'reference' || wf === 'edit')
+                || (wf === 'auto' && (wfs.includes('reference') || wfs.includes('edit')));
             strengthGroup.classList.toggle('dimmed', wf === 'txt2img' || usesNativeRefOrEdit);
+        }
+        if (aiImageProvider === 'cloudflare') {
+            renderCloudflareStatusUI();
+            const modVal = document.getElementById('cf-ai-model')?.value;
+            if (modVal) { try { localStorage.setItem('ult_cf_model', modVal); } catch (e) {} }
         }
         updateActionBtnForTab();
         updateGeneratedCommand();
@@ -8213,6 +8402,123 @@ document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('ai-lightbox-overlay')?.classList.add('hidden');
     };
 
+    function resizeDataUrlForCloudflare(srcDataUrl, maxSide = 512) {
+        return new Promise((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+                const w = img.naturalWidth || img.width;
+                const h = img.naturalHeight || img.height;
+                if (!w || !h) return resolve(srcDataUrl);
+                let tw = w;
+                let th = h;
+                if (Math.max(w, h) > maxSide) {
+                    const sc = maxSide / Math.max(w, h);
+                    tw = Math.max(64, Math.round(w * sc));
+                    th = Math.max(64, Math.round(h * sc));
+                }
+                const c = document.createElement('canvas');
+                c.width = tw;
+                c.height = th;
+                c.getContext('2d').drawImage(img, 0, 0, tw, th);
+                resolve(c.toDataURL('image/jpeg', 0.92));
+            };
+            img.onerror = () => resolve(srcDataUrl);
+            img.src = srcDataUrl;
+        });
+    }
+
+    async function generateAiImageWithCloudflare({ prompt, workflow, width, height, stepsVal, seedVal }) {
+        const { accountId, apiToken, model } = getCloudflareConfig();
+        const progWrap = document.getElementById('ai-gen-progress-wrap');
+        const progBar = document.getElementById('ai-gen-progress-bar');
+        const progPct = document.getElementById('ai-gen-progress-pct');
+        const progLbl = document.getElementById('ai-gen-progress-label');
+
+        showAiStageNotice('', 'info');
+        if (aiStageViewMode === 'compare') window.setAiStageViewMode('split');
+
+        const shortModel = model.split('/').pop();
+        progWrap?.classList.remove('hidden');
+        if (progBar) progBar.style.width = '18%';
+        if (progPct) progPct.textContent = '18%';
+        if (progLbl) {
+            progLbl.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Generating on Cloudflare Workers AI (${escapeHtml(shortModel)} · ${width}×${height})...`;
+        }
+
+        let simPct = 18;
+        const simTimer = setInterval(() => {
+            simPct = Math.min(90, simPct + 6);
+            if (progBar) progBar.style.width = `${simPct}%`;
+            if (progPct) progPct.textContent = `${simPct}%`;
+        }, 900);
+
+        try {
+            let initImage = null;
+            const referenceImages = [];
+            const rawPrimarySnapshot = (workflow !== 'txt2img' && aiReferences.length > 0) ? aiReferences[0].dataUrl : '';
+            if (workflow !== 'txt2img' && aiReferences.length > 0) {
+                // Cloudflare FLUX.2 docs recommend input_image_X <= 512px
+                initImage = await resizeDataUrlForCloudflare(aiReferences[0].dataUrl, 512);
+                for (let i = 1; i < Math.min(4, aiReferences.length); i++) {
+                    referenceImages.push(await resizeDataUrlForCloudflare(aiReferences[i].dataUrl, 512));
+                }
+            }
+
+            const res = await fetch('/api/cloudflare-ai/generate', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(apiToken ? { 'x-cf-token': apiToken } : {})
+                },
+                body: JSON.stringify({
+                    accountId,
+                    model,
+                    prompt,
+                    workflow,
+                    width,
+                    height,
+                    steps: stepsVal === '' ? null : parseInt(stepsVal, 10),
+                    seed: seedVal === '' ? -1 : parseInt(seedVal, 10),
+                    initImage,
+                    referenceImages
+                })
+            });
+
+            const data = await res.json();
+            if (!res.ok || !data || !data.success || !Array.isArray(data.images) || !data.images.length) {
+                if (res.status === 400 || res.status === 401 || res.status === 403) {
+                    window.toggleCloudflareSettings(true);
+                }
+                throw new Error(data?.error || `Cloudflare AI generation failed (HTTP ${res.status})`);
+            }
+
+            clearInterval(simTimer);
+            if (progBar) progBar.style.width = '100%';
+            if (progPct) progPct.textContent = '100%';
+            if (progLbl) progLbl.innerHTML = `<i class="fa-solid fa-check" style="color:#10b981;"></i> Generated via Cloudflare (${escapeHtml(shortModel)}) in ${(data.elapsedMs / 1000).toFixed(1)}s!`;
+
+            const entry = {
+                ...data.images[0],
+                elapsedMs: data.elapsedMs,
+                refDataUrl: rawPrimarySnapshot
+            };
+            aiHistory.unshift(entry);
+            if (aiHistory.length > 24) aiHistory = aiHistory.slice(0, 24);
+            renderAiResultItem(entry);
+
+            if (data.workflowNotice) {
+                showAiStageNotice(`<i class="fa-solid fa-circle-info"></i> ${escapeHtml(data.workflowNotice)}`, 'info');
+            }
+            logToConsole(`[Cloudflare AI] Generated ${shortModel} (${width}×${height}) in ${(data.elapsedMs / 1000).toFixed(1)}s.`, 'success');
+        } catch (err) {
+            showAiStageNotice(`<strong>Cloudflare AI error:</strong> ${escapeHtml(err.message)}`, 'error');
+            logToConsole(`[Cloudflare AI Error] ${err.message}`, 'error');
+        } finally {
+            clearInterval(simTimer);
+            setTimeout(() => { progWrap?.classList.add('hidden'); }, 1400);
+        }
+    }
+
     async function generateAiImageWithUnsloth() {
         const promptEl = document.getElementById('ai-img-prompt');
         const prompt = (promptEl?.value || '').trim();
@@ -8223,14 +8529,20 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        const { unslothUrl, apiKey, directMode } = getUnslothConfig();
         const workflow = document.getElementById('ai-img-workflow')?.value || 'auto';
         const { width, height } = computeAiOutputDimensions();
+        const stepsVal = (document.getElementById('ai-img-steps')?.value || '').trim();
+        const seedVal = (document.getElementById('ai-img-seed')?.value || '-1').trim();
+
+        if (aiImageProvider === 'cloudflare') {
+            await generateAiImageWithCloudflare({ prompt, workflow, width, height, stepsVal, seedVal });
+            return;
+        }
+
+        const { unslothUrl, apiKey, directMode } = getUnslothConfig();
         const strength = parseFloat(document.getElementById('ai-img-strength')?.value || '0.65');
         const negativePrompt = (document.getElementById('ai-img-negative')?.value || '').trim();
-        const stepsVal = (document.getElementById('ai-img-steps')?.value || '').trim();
         const guidanceVal = (document.getElementById('ai-img-guidance')?.value || '').trim();
-        const seedVal = (document.getElementById('ai-img-seed')?.value || '-1').trim();
         const batchSize = parseInt(document.getElementById('ai-img-batch')?.value || '1', 10) || 1;
 
         const initImage = (workflow !== 'txt2img' && aiReferences.length > 0) ? aiReferences[0].dataUrl : null;
@@ -8623,7 +8935,11 @@ document.addEventListener('DOMContentLoaded', () => {
     window.updateAiStrengthLabel();
 
     checkBackendHealth().then(() => {
-        window.checkUnslothStatus(false);
+        if (aiImageProvider === 'cloudflare') {
+            window.checkCloudflareAiStatus(false);
+        } else {
+            window.checkUnslothStatus(false);
+        }
     });
     updateGpuStatusUI();
     updateBatchQueueBadges();
