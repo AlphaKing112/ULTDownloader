@@ -28,7 +28,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=5.9">
+    <link rel="stylesheet" href="style.css?v=6.0">
 </head>
 <body>
     <div class="app-container studio-app">
@@ -1178,12 +1178,19 @@
                                 <span class="magic-remake-sub">Paste image + optional 2-word tweak → fresh original image, zero typing</span>
                             </button>
 
-                            <div class="ai-prompt-chips">
-                                <button type="button" class="ai-prompt-chip" onclick="applyAiPromptPreset('Turn this into a high-impact viral YouTube thumbnail with dramatic cinematic rim lighting, ultra sharp details, vibrant contrast')">🔥 YT Thumbnail</button>
-                                <button type="button" class="ai-prompt-chip" onclick="applyAiPromptPreset('Reimagine this scene in a neon cyberpunk city at night with rain reflections, glowing purple and cyan lights, cinematic 8k')">🌃 Cyberpunk</button>
-                                <button type="button" class="ai-prompt-chip" onclick="applyAiPromptPreset('Redraw this exact subject in vibrant modern anime key-art style, clean lineart, dramatic lighting')">🎌 Anime Art</button>
-                                <button type="button" class="ai-prompt-chip" onclick="applyAiPromptPreset('Transform this into a stylized 3D Pixar-quality character render, soft studio key light, expressive details')">🧸 3D Render</button>
-                                <button type="button" class="ai-prompt-chip" onclick="applyAiPromptPreset('Keep the subject identical, replace the background with a clean dark streaming studio with subtle RGB glow')">🎙️ Studio BG</button>
+                            <div class="ai-style-bar">
+                                <div class="ai-style-bar-header">
+                                    <span><i class="fa-solid fa-swatchbook"></i> Style Boost <small class="text-muted">(pick 1 optional)</small></span>
+                                    <span class="ai-style-active-tag hidden" id="ai-style-active-tag"></span>
+                                </div>
+                                <div class="ai-prompt-chips" id="ai-style-chips">
+                                    <button type="button" class="ai-prompt-chip" data-style-id="yt_thumb" onclick="toggleAiStyleChip('yt_thumb')" title="Toggle viral YouTube thumbnail style boost">🔥 YT Thumbnail</button>
+                                    <button type="button" class="ai-prompt-chip" data-style-id="realistic" onclick="toggleAiStyleChip('realistic')" title="Toggle ultra-sharp realistic DSLR photo boost">📸 Realistic Photo</button>
+                                    <button type="button" class="ai-prompt-chip" data-style-id="cyberpunk" onclick="toggleAiStyleChip('cyberpunk')" title="Toggle neon cyberpunk night style boost">🌃 Cyberpunk</button>
+                                    <button type="button" class="ai-prompt-chip" data-style-id="anime" onclick="toggleAiStyleChip('anime')" title="Toggle vibrant anime key-art style boost">🎌 Anime Art</button>
+                                    <button type="button" class="ai-prompt-chip" data-style-id="render3d" onclick="toggleAiStyleChip('render3d')" title="Toggle stylized 3D Pixar-style render boost">🧸 3D Render</button>
+                                    <button type="button" class="ai-prompt-chip" data-style-id="studio_bg" onclick="toggleAiStyleChip('studio_bg')" title="Toggle dark streaming studio background boost">🎙️ Studio BG</button>
+                                </div>
                             </div>
                         </div>
 
@@ -2174,6 +2181,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-    <script src="app.js?v=7.0"></script>
+    <script src="app.js?v=7.1"></script>
 </body>
 </html>

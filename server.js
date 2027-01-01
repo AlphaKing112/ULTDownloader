@@ -7124,14 +7124,16 @@ const server = http.createServer((req, res) => {
                 let userInstruction;
 
                 if (mode === 'remake' && imageDataUrl) {
-                    systemPrompt = 'You are an expert AI image prompt writer for FLUX diffusion models. Output ONLY the final image generation prompt — no preamble, no quotes around the whole response, no bullet points, no explanations. Keep it 2–4 vivid sentences (~60–110 words).';
+                    systemPrompt = 'You are an expert AI image prompt writer for FLUX diffusion models. Output ONLY the final image generation prompt — no preamble, no quotes around the whole response, no bullet points, no explanations. Keep it 2–4 vivid sentences (~60–120 words).';
                     userInstruction = [
                         'Look at this reference image and write a rich, cinematic FLUX text-to-image prompt that creates a 100% BRAND-NEW original photo inspired by its subject, lighting, mood, color palette, and visual energy.',
                         'IMPORTANT RULES:',
-                        '- Describe a fresh camera angle and brand-new people/faces/composition so it does NOT look copied.',
-                        '- Remove ALL overlay title text, watermarks, YouTube thumbnail text, and commercial brand logos on clothes/hats/signs (unless the user note below explicitly asks for specific text or a year).',
+                        '- Describe a completely fresh camera angle, brand-new different people/faces, and a fresh composition so it does NOT copy the original photo.',
+                        '- Always remove commercial brand logos on clothes/hats/signs (like gym/store logos) and watermarks.',
+                        '- If the user note asks to "keep text" or mentions specific title text, describe that exact overlay title wording in "double quotes" along with its exact font style, color, outline, curved underline, and corner position — while still making the entire photo scene behind it 100% brand-new.',
+                        '- Otherwise (if the user did NOT ask to keep text), specify NO overlay title text and NO watermarks.',
                         '- Specify crisp photographic quality, lighting, and atmosphere.',
-                        userNote ? `USER TWEAK / REQUEST (MUST FOLLOW): ${userNote}` : 'USER TWEAK: Make a clean, striking brand-new photo with NO overlay text and NO brand logos.'
+                        userNote ? `USER TWEAK / STYLE (MUST FOLLOW): ${userNote}` : 'USER TWEAK: Make a clean, striking brand-new photo with NO overlay text and NO brand logos.'
                     ].join('\n');
                 } else if (imageDataUrl) {
                     systemPrompt = 'You are an expert AI image editing prompt writer for FLUX models. Output ONLY the final prompt — no preamble, no markdown, no explanations. Keep it concise and specific (2–3 sentences).';

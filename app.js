@@ -8036,6 +8036,60 @@ document.addEventListener('DOMContentLoaded', () => {
         updateActionBtnForTab();
     };
 
+    const AI_STYLE_PRESETS = {
+        yt_thumb: {
+            label: 'YT Thumbnail',
+            suffix: 'high-impact viral YouTube thumbnail style, dramatic cinematic rim lighting, ultra-sharp details, vibrant rich contrast, eye-catching composition'
+        },
+        realistic: {
+            label: 'Realistic Photo',
+            suffix: 'ultra-sharp realistic DSLR candid photograph, natural lens depth of field, authentic lighting, crisp textures, true-to-life colors'
+        },
+        cyberpunk: {
+            label: 'Cyberpunk',
+            suffix: 'neon cyberpunk night aesthetic, glowing purple and cyan city lights, wet reflective surfaces, moody atmospheric cinematic lighting'
+        },
+        anime: {
+            label: 'Anime Art',
+            suffix: 'vibrant modern anime key-art illustration style, crisp detailed lineart, dramatic cel-shaded lighting, rich expressive colors'
+        },
+        render3d: {
+            label: '3D Render',
+            suffix: 'stylized 3D Pixar-quality cinematic character and environment render, soft studio key lighting, smooth subsurface materials, ultra-clean detail'
+        },
+        studio_bg: {
+            label: 'Studio BG',
+            suffix: 'clean dark creator streaming studio background with subtle purple and cyan RGB rim lighting, sharp foreground subject separation'
+        }
+    };
+    let activeAiStyleId = '';
+
+    window.toggleAiStyleChip = function(styleId) {
+        activeAiStyleId = (activeAiStyleId === styleId) ? '' : (AI_STYLE_PRESETS[styleId] ? styleId : '');
+        document.querySelectorAll('#ai-style-chips .ai-prompt-chip').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.styleId === activeAiStyleId);
+        });
+        const tagEl = document.getElementById('ai-style-active-tag');
+        if (tagEl) {
+            if (activeAiStyleId && AI_STYLE_PRESETS[activeAiStyleId]) {
+                tagEl.textContent = `Active: ${AI_STYLE_PRESETS[activeAiStyleId].label}`;
+                tagEl.classList.remove('hidden');
+            } else {
+                tagEl.classList.add('hidden');
+            }
+        }
+        updateGeneratedCommand();
+    };
+
+    function composeAiPromptWithStyle(rawPrompt) {
+        const base = String(rawPrompt || '').trim();
+        const style = activeAiStyleId ? AI_STYLE_PRESETS[activeAiStyleId] : null;
+        if (!style) return base;
+        if (!base) return style.suffix;
+        if (base.toLowerCase().includes(style.suffix.slice(0, 28).toLowerCase())) return base;
+        return `${base}. Style: ${style.suffix}`;
+    }
+
     window.applyAiPromptPreset = function(text) {
         const area = document.getElementById('ai-img-prompt');
         if (!area) return;
@@ -8046,12 +8100,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function requestAiWrittenPrompt({ mode = 'enhance' } = {}) {
         const promptEl = document.getElementById('ai-img-prompt');
-        const userNote = (promptEl?.value || '').trim();
+        const rawNote = (promptEl?.value || '').trim();
+        const styleObj = activeAiStyleId ? AI_STYLE_PRESETS[activeAiStyleId] : null;
+        const userNote = styleObj
+            ? (rawNote ? `${rawNote}. Apply style: ${styleObj.suffix}` : `Apply style: ${styleObj.suffix}`)
+            : rawNote;
         const workflow = document.getElementById('ai-img-workflow')?.value || 'auto';
         const hasRef = aiReferences.length > 0;
 
         if (!hasRef && !userNote) {
-            throw new Error('Paste a reference image (Ctrl+V) or type a couple words first!');
+            throw new Error('Paste a reference image (Ctrl+V), pick a Style Boost, or type a couple words first!');
         }
 
         const { accountId, apiToken } = getCloudflareConfig();
@@ -8874,9 +8932,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function generateAiImageWithUnsloth() {
         const promptEl = document.getElementById('ai-img-prompt');
-        const prompt = (promptEl?.value || '').trim();
+        const rawPrompt = (promptEl?.value || '').trim();
+        const prompt = composeAiPromptWithStyle(rawPrompt);
         if (!prompt) {
-            showAiStageNotice('Describe what you want to make in the prompt box first!', 'error');
+            showAiStageNotice('Describe what you want to make, pick a Style Boost, or click <strong>Magic Remake</strong>!', 'error');
             promptEl?.focus();
             logToConsole('[AI Image Studio] Please enter a prompt describing what you want.', 'error');
             return;
