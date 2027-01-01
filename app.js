@@ -7271,10 +7271,12 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     window.saveUnslothApiKeyAndConnect = async function() {
-        const urlVal = (document.getElementById('unsloth-url-input')?.value.trim() || 'http://127.0.0.1:8888').replace(/\/+$/, '');
+        const rawUrl = (document.getElementById('unsloth-url-input')?.value.trim() || '').replace(/\/+$/, '');
+        const urlVal = rawUrl || (serverIsCloud ? '' : 'http://127.0.0.1:8888');
         const keyVal = (document.getElementById('unsloth-apikey-input')?.value.trim() || '');
         try {
-            localStorage.setItem('ult_unsloth_url', urlVal);
+            if (urlVal) localStorage.setItem('ult_unsloth_url', urlVal);
+            else localStorage.removeItem('ult_unsloth_url');
             if (keyVal) localStorage.setItem('ult_unsloth_token', keyVal);
             else localStorage.removeItem('ult_unsloth_token');
         } catch (e) {}
@@ -7356,9 +7358,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 else navDot.classList.add('hidden');
             }
             if (st.needsTunnel) {
-                titleEl.textContent = 'Cloud Site · Paste Unsloth Tunnel URL';
-                subEl.textContent = 'Unsloth Studio → Settings → Remote & LAN → Start';
-                if (stagePill) stagePill.textContent = 'Tunnel Setup Needed';
+                titleEl.textContent = 'Cloud Site · Paste Global HTTPS URL';
+                subEl.textContent = 'Unsloth Studio → API → Global HTTPS → Start';
+                if (stagePill) stagePill.textContent = 'Tunnel URL Needed';
+                const urlEl = document.getElementById('unsloth-url-input');
+                if (urlEl && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\/?$/i.test(urlEl.value.trim())) {
+                    urlEl.value = '';
+                    urlEl.placeholder = 'Paste https://xxxx.trycloudflare.com from Unsloth Global HTTPS';
+                }
             } else {
                 titleEl.textContent = 'Unsloth Studio Offline';
                 subEl.textContent = `Start Unsloth Studio at ${st.baseUrl || '127.0.0.1:8888'}`;

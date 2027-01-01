@@ -6011,7 +6011,7 @@ const server = http.createServer((req, res) => {
             if (isLoopback) {
                 if (!isTrustedLocal && !matchesEnv) {
                     throw Object.assign(
-                        new Error('Deployed cloud mode cannot reach your PC\'s localhost directly. Turn on Remote Access in Unsloth Studio (Settings → Remote & LAN → Start) and paste the https://...trycloudflare.com URL — or turn on Direct Browser Mode if you added this site to Unsloth CORS.'),
+                        new Error('Deployed cloud mode cannot reach your PC\'s localhost (127.0.0.1). In Unsloth Studio → API tab, click Global HTTPS → Start, then paste the https://...trycloudflare.com URL into the Unsloth Studio URL box.'),
                         { statusCode: 403, needsTunnel: true }
                     );
                 }

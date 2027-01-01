@@ -5789,6 +5789,10 @@ html.live-snap-cursor-hidden * {
     display: none !important;
 }
 
+#ai-ref-file-input {
+    display: none !important;
+}
+
 .ai-stage-engine-pill {
     font-size: 11px;
     font-weight: 600;

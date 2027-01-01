@@ -28,7 +28,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=5.3">
+    <link rel="stylesheet" href="style.css?v=5.4">
 </head>
 <body>
     <div class="app-container studio-app">
@@ -994,8 +994,8 @@
                                 <div class="unsloth-cloud-guide hidden" id="unsloth-cloud-guide">
                                     <i class="fa-solid fa-cloud" style="color:#38bdf8;"></i>
                                     <div>
-                                        <strong>Connected via Cloud Website:</strong> Your home PC's <code>127.0.0.1</code> isn't reachable from Render directly.
-                                        In <strong>Unsloth Studio → Settings → Remote &amp; LAN</strong> click <strong>Start</strong>, then paste the <code>https://...trycloudflare.com</code> URL below (or set <code>UNSLOTH_URL</code> + <code>UNSLOTH_API_KEY</code> in Render Env Vars for everyone).
+                                        <strong>Connected via Cloud Website:</strong> Render cannot reach <code>http://127.0.0.1:8888</code> on your PC.
+                                        In <strong>Unsloth Studio → API tab</strong>, click <strong>Global HTTPS → Start</strong>, then replace the URL below with your <code>https://...trycloudflare.com</code> link (or set <code>UNSLOTH_URL</code> + <code>UNSLOTH_API_KEY</code> in Render Env Vars).
                                     </div>
                                 </div>
 
@@ -1763,7 +1763,7 @@
                                 </div>
                             </div>
 
-                            <input type="file" id="ai-ref-file-input" accept="image/*" multiple class="hidden">
+                            <input type="file" id="ai-ref-file-input" accept="image/*" multiple class="hidden" style="display:none;">
 
                             <div class="ai-ref-dropzone" id="ai-ref-dropzone" tabindex="0">
                                 <div class="ai-ref-empty" id="ai-ref-empty">
@@ -2045,6 +2045,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-    <script src="app.js?v=6.3"></script>
+    <script src="app.js?v=6.4"></script>
 </body>
 </html>
