@@ -994,8 +994,9 @@
                                 <div class="unsloth-cloud-guide hidden" id="unsloth-cloud-guide">
                                     <i class="fa-solid fa-cloud" style="color:#38bdf8;"></i>
                                     <div>
-                                        <strong>Connected via Cloud Website:</strong> Render cannot reach <code>http://127.0.0.1:8888</code> on your PC.
-                                        In <strong>Unsloth Studio → API tab</strong>, click <strong>Global HTTPS → Start</strong>, then replace the URL below with your <code>https://...trycloudflare.com</code> link (or set <code>UNSLOTH_URL</code> + <code>UNSLOTH_API_KEY</code> in Render Env Vars).
+                                        <strong>Cloud Site Connection (2 Ways):</strong><br>
+                                        <strong>1) Zero-Tunnel (This PC):</strong> Keep <code>http://127.0.0.1:8888</code> and add this site URL under <strong>Unsloth → Settings → Remote &amp; LAN → Browser access (CORS)</strong>.<br>
+                                        <strong>2) Phone / Anywhere:</strong> Click <strong>Cloudflare URL → Start</strong> in Unsloth and paste the <code>https://...trycloudflare.com</code> link below.
                                     </div>
                                 </div>
 
@@ -2045,6 +2046,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-    <script src="app.js?v=6.4"></script>
+    <script src="app.js?v=6.5"></script>
 </body>
 </html>
