@@ -8044,6 +8044,165 @@ document.addEventListener('DOMContentLoaded', () => {
         updateGeneratedCommand();
     };
 
+    async function requestAiWrittenPrompt({ mode = 'enhance' } = {}) {
+        const promptEl = document.getElementById('ai-img-prompt');
+        const userNote = (promptEl?.value || '').trim();
+        const workflow = document.getElementById('ai-img-workflow')?.value || 'auto';
+        const hasRef = aiReferences.length > 0;
+
+        if (!hasRef && !userNote) {
+            throw new Error('Paste a reference image (Ctrl+V) or type a couple words first!');
+        }
+
+        const { accountId, apiToken } = getCloudflareConfig();
+        const hasCloudflareCreds = Boolean(serverCloudflareEnvConfigured || (apiToken && /^[a-f0-9]{32}$/i.test(accountId)));
+        const errors = [];
+
+        // 1. Try Cloudflare Llama 4 Scout Vision (fast ~1.5s, ~10 Neurons, works even while Unsloth is your image GPU!)
+        if (hasCloudflareCreds) {
+            try {
+                const visionImage = hasRef ? await resizeDataUrlForCloudflare(aiReferences[0].dataUrl, 768) : '';
+                const res = await fetch('/api/cloudflare-ai/describe', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        ...(apiToken ? { 'x-cf-token': apiToken } : {})
+                    },
+                    body: JSON.stringify({
+                        accountId,
+                        mode,
+                        prompt: userNote,
+                        workflow,
+                        image: visionImage
+                    })
+                });
+                const data = await res.json();
+                if (data?.quota) syncCfQuotaFromServer(data.quota);
+                if (res.ok && data?.success && data.enhancedPrompt) {
+                    return { prompt: data.enhancedPrompt, source: 'Cloudflare Vision AI' };
+                }
+                errors.push(data?.error || `Cloudflare Vision HTTP ${res.status}`);
+            } catch (e) {
+                errors.push(e.message);
+            }
+        }
+
+        // 2. Fallback: Unsloth Studio built-in FLUX.3 Prompt Upsampler
+        const { unslothUrl, apiKey, directMode } = getUnslothConfig();
+        if (unslothStatusState.authenticated || unslothUrl) {
+            try {
+                const basePrompt = mode === 'remake'
+                    ? (userNote
+                        ? `Create a brand-new original wide-angle photo inspired by this scene (different people, fresh angle, no brand logos or overlay text). User tweak: ${userNote}`
+                        : 'Create a brand-new original wide-angle photo inspired by this scene with different people, a fresh camera angle, and zero overlay title text or brand logos.')
+                    : (userNote || 'Enhance into a vivid, ultra-sharp cinematic photograph.');
+                const refPayload = hasRef ? [await resizeDataUrlForCloudflare(aiReferences[0].dataUrl, 768)] : [];
+
+                if (directMode) {
+                    const up = await directUnslothJson(unslothUrl, '/api/inference/images/prompt-upsampler/preview', {
+                        method: 'POST',
+                        token: apiKey,
+                        body: { prompt: basePrompt, ...(refPayload.length ? { reference_images: refPayload } : {}) }
+                    });
+                    if (up.ok && up.data?.enhanced_prompt) {
+                        return { prompt: String(up.data.enhanced_prompt).trim(), source: 'Unsloth Prompt Upsampler' };
+                    }
+                    errors.push(extractUnslothError(up.data, `Unsloth upsampler HTTP ${up.status}`));
+                } else {
+                    const upRes = await fetch('/api/unsloth/enhance-prompt', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            ...(apiKey ? { 'x-unsloth-token': apiKey } : {})
+                        },
+                        body: JSON.stringify({ unslothUrl, prompt: basePrompt, referenceImages: refPayload })
+                    });
+                    const upData = await upRes.json();
+                    if (upRes.ok && upData?.success && upData.enhancedPrompt) {
+                        return { prompt: upData.enhancedPrompt, source: 'Unsloth Prompt Upsampler' };
+                    }
+                    errors.push(upData?.error || `Unsloth upsampler HTTP ${upRes.status}`);
+                }
+            } catch (e) {
+                errors.push(e.message);
+            }
+        }
+
+        throw new Error(
+            errors.length
+                ? `Could not auto-write prompt (${errors[0]}). Connect Cloudflare AI (Account ID + Token) for instant AI Vision prompt writing!`
+                : 'Connect Cloudflare AI (Account ID + Token) once so AI Vision can read your reference image and write prompts automatically!'
+        );
+    }
+
+    window.aiWritePromptFromReference = async function() {
+        const btn = document.getElementById('btn-ai-write-prompt');
+        const promptEl = document.getElementById('ai-img-prompt');
+        if (!btn || btn.disabled) return;
+        const origHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Writing...</span>';
+        showAiStageNotice('', 'info');
+        try {
+            const wf = document.getElementById('ai-img-workflow')?.value || 'auto';
+            const mode = (wf === 'txt2img' || (aiReferences.length > 0 && !promptEl?.value.trim())) ? 'remake' : 'enhance';
+            const res = await requestAiWrittenPrompt({ mode });
+            if (promptEl) {
+                promptEl.value = res.prompt;
+                promptEl.focus();
+            }
+            updateGeneratedCommand();
+            showAiStageNotice(`<i class="fa-solid fa-sparkles"></i> Wrote prompt via <strong>${escapeHtml(res.source)}</strong> — review or click Generate!`, 'info');
+            logToConsole(`[AI Prompt Writer] Generated prompt via ${res.source}.`, 'success');
+        } catch (err) {
+            showAiStageNotice(`<strong>AI Write Prompt:</strong> ${escapeHtml(err.message)}`, 'warn');
+            logToConsole(`[AI Prompt Writer Error] ${err.message}`, 'error');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = origHtml;
+        }
+    };
+
+    window.magicRemakeNewImage = async function() {
+        if (isTaskRunning) return;
+        const btn = document.getElementById('btn-ai-magic-remake');
+        const promptEl = document.getElementById('ai-img-prompt');
+        if (!btn || btn.disabled) return;
+
+        if (aiReferences.length === 0 && !(promptEl?.value || '').trim()) {
+            showAiStageNotice('Paste a reference image (<kbd>Ctrl+V</kbd>) or type 2–3 words first, then click <strong>Magic Remake</strong>!', 'warn');
+            promptEl?.focus();
+            return;
+        }
+
+        const origHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="magic-remake-main"><i class="fa-solid fa-spinner fa-spin"></i> <span>Reading reference &amp; writing brand-new prompt...</span></span><span class="magic-remake-sub">AI Vision is describing a fresh original scene (no copied faces/text/logos)</span>';
+        showAiStageNotice('', 'info');
+
+        try {
+            const res = await requestAiWrittenPrompt({ mode: 'remake' });
+            if (promptEl) promptEl.value = res.prompt;
+
+            // Switch to Text Only so FLUX generates a 100% BRAND-NEW original photo from the fresh description instead of copying old faces/logos!
+            const wfSel = document.getElementById('ai-img-workflow');
+            if (wfSel) {
+                wfSel.value = 'txt2img';
+                window.updateAiWorkflowControls();
+            }
+
+            logToConsole(`[Magic Remake] AI Vision (${res.source}) wrote brand-new prompt — starting generation!`, 'success');
+            btn.disabled = false;
+            btn.innerHTML = origHtml;
+            actionBtn?.click();
+        } catch (err) {
+            showAiStageNotice(`<strong>Magic Remake:</strong> ${escapeHtml(err.message)}`, 'warn');
+            logToConsole(`[Magic Remake Error] ${err.message}`, 'error');
+            btn.disabled = false;
+            btn.innerHTML = origHtml;
+        }
+    };
+
     window.updateAiStrengthLabel = function() {
         const slider = document.getElementById('ai-img-strength');
         const label = document.getElementById('ai-img-strength-val');

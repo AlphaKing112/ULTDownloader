@@ -28,7 +28,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=5.8">
+    <link rel="stylesheet" href="style.css?v=5.9">
 </head>
 <body>
     <div class="app-container studio-app">
@@ -1166,9 +1166,18 @@
                         <div class="form-group">
                             <div class="label-with-val">
                                 <label for="ai-img-prompt"><i class="fa-solid fa-wand-magic-sparkles"></i> What do you want to make?</label>
-                                <span class="range-hint">Ctrl+Enter to Generate</span>
+                                <button type="button" class="ai-write-pill-btn" id="btn-ai-write-prompt" onclick="aiWritePromptFromReference()" title="Let AI look at your pasted reference image (or short 3-word note) and write a full detailed prompt for you">
+                                    <i class="fa-solid fa-sparkles"></i> <span>AI Write Prompt</span>
+                                </button>
                             </div>
-                            <textarea id="ai-img-prompt" class="ai-prompt-textarea" rows="4" placeholder="Describe your new image based on the pasted reference (e.g. 'Turn this into a viral YouTube thumbnail with cyberpunk neon lighting and dramatic glow', 'Put the subject in a futuristic racing suit on a neon track')..."></textarea>
+                            <textarea id="ai-img-prompt" class="ai-prompt-textarea" rows="4" placeholder="Write just 2–3 words (e.g. 'no text', '2027', 'night cyberpunk') — or leave blank after pasting an image and click Magic Remake below!"></textarea>
+
+                            <!-- 1-Click Magic Remake Bar (Zero Typing Needed!) -->
+                            <button type="button" class="btn-ai-magic-remake" id="btn-ai-magic-remake" onclick="magicRemakeNewImage()" title="Reads your pasted reference with AI Vision, writes a fresh copyright-clean prompt (no copied faces/text/logos), and generates a 100% brand-new image in 1 click!">
+                                <span class="magic-remake-main"><i class="fa-solid fa-wand-sparkles"></i> <span>Magic Remake — Brand-New Image (1 Click)</span></span>
+                                <span class="magic-remake-sub">Paste image + optional 2-word tweak → fresh original image, zero typing</span>
+                            </button>
+
                             <div class="ai-prompt-chips">
                                 <button type="button" class="ai-prompt-chip" onclick="applyAiPromptPreset('Turn this into a high-impact viral YouTube thumbnail with dramatic cinematic rim lighting, ultra sharp details, vibrant contrast')">🔥 YT Thumbnail</button>
                                 <button type="button" class="ai-prompt-chip" onclick="applyAiPromptPreset('Reimagine this scene in a neon cyberpunk city at night with rain reflections, glowing purple and cyan lights, cinematic 8k')">🌃 Cyberpunk</button>
@@ -2165,6 +2174,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-    <script src="app.js?v=6.9"></script>
+    <script src="app.js?v=7.0"></script>
 </body>
 </html>

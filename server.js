@@ -6635,6 +6635,37 @@ const server = http.createServer((req, res) => {
             return;
         }
 
+        // 6. POST /api/unsloth/enhance-prompt (Unsloth built-in FLUX.3 prompt upsampler preview)
+        if (pathname === '/api/unsloth/enhance-prompt') {
+            readJsonBody(req, 12 * 1024 * 1024).then(async (body) => {
+                const baseUrl = resolveUnslothBaseUrl(body.unslothUrl);
+                const token = resolveUnslothToken(body.apiKey);
+                const prompt = String(body.prompt || '').trim() || 'Create a brand new cinematic high-detail version of this scene without any overlay text or brand logos.';
+                const validDataUrl = (s) => typeof s === 'string' && /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(s.trim());
+                const refs = Array.isArray(body.referenceImages) ? body.referenceImages.filter(validDataUrl).slice(0, 4) : [];
+
+                const payload = { prompt };
+                if (refs.length) payload.reference_images = refs;
+
+                const upRes = await unslothJson(baseUrl, '/api/inference/images/prompt-upsampler/preview', {
+                    method: 'POST',
+                    token,
+                    body: payload,
+                    timeoutMs: 30000
+                });
+                if (!upRes.ok || !upRes.data?.enhanced_prompt) {
+                    return sendJson(upRes.status || 400, {
+                        success: false,
+                        error: extractFastApiError(upRes.data, `Unsloth prompt upsampler unavailable (HTTP ${upRes.status}).`)
+                    });
+                }
+                return sendJson(200, { success: true, enhancedPrompt: String(upRes.data.enhanced_prompt).trim(), source: 'unsloth' });
+            }).catch((err) => {
+                sendJson(err.statusCode || 500, { success: false, error: err.message || 'Prompt enhancement failed' });
+            });
+            return;
+        }
+
         return sendJson(404, { success: false, error: 'Unknown Unsloth proxy endpoint' });
     }
 
@@ -7064,6 +7095,124 @@ const server = http.createServer((req, res) => {
                 });
             }).catch((err) => {
                 sendCfJson(err.statusCode || 500, { success: false, error: err.message || 'Cloudflare Workers AI generation failed' });
+            });
+            return;
+        }
+
+        // 3. POST /api/cloudflare-ai/describe (Vision AI prompt writer for 1-click Magic Remake & Prompt Expand)
+        if (pathname === '/api/cloudflare-ai/describe') {
+            readJsonBody(req, 8 * 1024 * 1024).then(async (body) => {
+                const { token, accountId } = resolveCfCredentials(body);
+                if (!token) {
+                    return sendCfJson(401, { success: false, error: 'Cloudflare Workers AI API Token is required for AI Vision prompt writing.' });
+                }
+                if (!/^[a-f0-9]{32}$/i.test(accountId)) {
+                    return sendCfJson(400, { success: false, error: 'Valid 32-character Cloudflare Account ID is required.' });
+                }
+
+                const mode = String(body.mode || 'remake').toLowerCase(); // 'remake' | 'enhance'
+                const userNote = String(body.prompt || '').trim().slice(0, 600);
+                const workflowHint = String(body.workflow || 'auto').toLowerCase();
+                const validDataUrl = (s) => typeof s === 'string' && /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(s.trim());
+                const imageDataUrl = validDataUrl(body.image) ? body.image.trim() : '';
+
+                if (!imageDataUrl && !userNote) {
+                    return sendCfJson(400, { success: false, error: 'Paste a reference image or type a few words first.' });
+                }
+
+                let systemPrompt;
+                let userInstruction;
+
+                if (mode === 'remake' && imageDataUrl) {
+                    systemPrompt = 'You are an expert AI image prompt writer for FLUX diffusion models. Output ONLY the final image generation prompt — no preamble, no quotes around the whole response, no bullet points, no explanations. Keep it 2–4 vivid sentences (~60–110 words).';
+                    userInstruction = [
+                        'Look at this reference image and write a rich, cinematic FLUX text-to-image prompt that creates a 100% BRAND-NEW original photo inspired by its subject, lighting, mood, color palette, and visual energy.',
+                        'IMPORTANT RULES:',
+                        '- Describe a fresh camera angle and brand-new people/faces/composition so it does NOT look copied.',
+                        '- Remove ALL overlay title text, watermarks, YouTube thumbnail text, and commercial brand logos on clothes/hats/signs (unless the user note below explicitly asks for specific text or a year).',
+                        '- Specify crisp photographic quality, lighting, and atmosphere.',
+                        userNote ? `USER TWEAK / REQUEST (MUST FOLLOW): ${userNote}` : 'USER TWEAK: Make a clean, striking brand-new photo with NO overlay text and NO brand logos.'
+                    ].join('\n');
+                } else if (imageDataUrl) {
+                    systemPrompt = 'You are an expert AI image editing prompt writer for FLUX models. Output ONLY the final prompt — no preamble, no markdown, no explanations. Keep it concise and specific (2–3 sentences).';
+                    userInstruction = [
+                        `Look at this reference image and turn the user's short idea into a crystal-clear, specific FLUX prompt for "${workflowHint}" mode.`,
+                        'Put any exact text to show or replace inside "double quotes". Explicitly describe what to change and what to keep.',
+                        userNote ? `USER SHORT IDEA: ${userNote}` : 'USER SHORT IDEA: Enhance this image into a dramatic, ultra-sharp viral YouTube thumbnail with cinematic lighting.'
+                    ].join('\n');
+                } else {
+                    systemPrompt = 'You are an expert AI image prompt writer for FLUX diffusion models. Output ONLY the final image prompt — no preamble, no explanations. Keep it 2–3 vivid cinematic sentences.';
+                    userInstruction = `Expand this short idea into a detailed, cinematic, ultra-sharp FLUX image prompt (no unwanted text unless quoted): ${userNote}`;
+                }
+
+                const modelToUse = imageDataUrl
+                    ? '@cf/meta/llama-4-scout-17b-16e-instruct'
+                    : '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+
+                const userContent = imageDataUrl
+                    ? [
+                        { type: 'text', text: userInstruction },
+                        { type: 'image_url', image_url: { url: imageDataUrl } }
+                    ]
+                    : userInstruction;
+
+                const callCfVision = async (cfModel) => {
+                    const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${cfModel}`;
+                    const resp = await fetch(url, {
+                        method: 'POST',
+                        headers: {
+                            'Authorization': `Bearer ${token}`,
+                            'Content-Type': 'application/json'
+                        },
+                        body: JSON.stringify({
+                            messages: [
+                                { role: 'system', content: systemPrompt },
+                                { role: 'user', content: userContent }
+                            ],
+                            max_tokens: 240,
+                            temperature: 0.7
+                        }),
+                        signal: AbortSignal.timeout(30000)
+                    });
+                    const json = await resp.json().catch(() => null);
+                    return { ok: resp.ok, status: resp.status, json };
+                };
+
+                let resObj = await callCfVision(modelToUse);
+                if (!resObj.ok && imageDataUrl) {
+                    // Fallback to llama-3.2-11b-vision-instruct if Scout is unavailable
+                    resObj = await callCfVision('@cf/meta/llama-3.2-11b-vision-instruct');
+                }
+
+                if (!resObj.ok || !resObj.json || resObj.json.success === false) {
+                    return sendCfJson(resObj.status || 500, {
+                        success: false,
+                        error: extractCfError(resObj.json, `Cloudflare AI Vision failed (HTTP ${resObj.status}).`)
+                    });
+                }
+
+                let text = resObj.json?.result?.response
+                    || resObj.json?.result?.choices?.[0]?.message?.content
+                    || resObj.json?.choices?.[0]?.message?.content
+                    || '';
+                text = String(text).trim().replace(/^["']|["']$/g, '').trim();
+                if (!text) {
+                    return sendCfJson(500, { success: false, error: 'Vision AI returned an empty prompt.' });
+                }
+
+                const visionNeurons = Number(resObj.json?.result?.usage?.neurons) || 12;
+                recordTrackedCfNeurons(accountId, visionNeurons);
+                const quota = buildCfQuotaSnapshot(accountId, { lastCost: visionNeurons });
+
+                return sendCfJson(200, {
+                    success: true,
+                    enhancedPrompt: text,
+                    source: 'cloudflare_vision',
+                    neuronsUsed: visionNeurons,
+                    quota
+                });
+            }).catch((err) => {
+                sendCfJson(err.statusCode || 500, { success: false, error: err.message || 'Vision prompt generation failed' });
             });
             return;
         }
