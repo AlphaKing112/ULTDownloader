@@ -28,7 +28,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=5.7">
+    <link rel="stylesheet" href="style.css?v=5.8">
 </head>
 <body>
     <div class="app-container studio-app">
@@ -1937,6 +1937,12 @@
                                     <div class="ai-live-badge hidden" id="ai-live-badge">
                                         <span class="ai-live-pulse"></span> LIVE DENOISING PREVIEW
                                     </div>
+                                    <div class="ai-generating-overlay hidden" id="ai-generating-overlay">
+                                        <div class="ai-generating-pill">
+                                            <i class="fa-solid fa-spinner fa-spin"></i>
+                                            <span id="ai-generating-overlay-text">Generating new image...</span>
+                                        </div>
+                                    </div>
                                 </div>
                             </div>
 
@@ -2159,6 +2165,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-    <script src="app.js?v=6.8"></script>
+    <script src="app.js?v=6.9"></script>
 </body>
 </html>

@@ -373,7 +373,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const meta = tabMetadata[activeTabId];
         if (meta) {
             tabTitle.textContent = meta.title;
-            optionBadge.textContent = meta.optionBadge;
+            optionBadge.textContent = (activeTabId === 'tab-ai-image' && window.__aiImageProvider === 'cloudflare')
+                ? 'Cloudflare 24/7'
+                : meta.optionBadge;
             const iconCls = meta.icon.includes(' ') ? meta.icon : `fa-solid ${meta.icon}`;
             headerIcon.className = `${iconCls} header-icon`;
             const crumbLabel = document.getElementById('topbar-active-tool-label');
@@ -5789,8 +5791,17 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             if (activeTabId === 'tab-ai-image') {
-                await generateAiImageWithUnsloth();
-                resetExecutionState();
+                const origBtnSpan = actionBtn.querySelector('span')?.textContent;
+                if (actionBtn.querySelector('span')) actionBtn.querySelector('span').textContent = 'Generating...';
+                try {
+                    await generateAiImageWithUnsloth();
+                } catch (aiErr) {
+                    showAiStageNotice(`<strong>Generation error:</strong> ${escapeHtml(aiErr.message || String(aiErr))}`, 'error');
+                    logToConsole(`[AI Image Studio Error] ${aiErr.message || aiErr}`, 'error');
+                } finally {
+                    resetExecutionState();
+                    if (origBtnSpan && actionBtn.querySelector('span')) updateActionBtnForTab();
+                }
                 return;
             }
 
@@ -8514,6 +8525,7 @@ document.addEventListener('DOMContentLoaded', () => {
     window.selectAiHistoryItem = function(idx) {
         const item = aiHistory[idx];
         if (!item) return;
+        showAiStageNotice('', 'info');
         renderAiResultItem(item);
     };
 
@@ -8599,12 +8611,16 @@ document.addEventListener('DOMContentLoaded', () => {
         const progBar = document.getElementById('ai-gen-progress-bar');
         const progPct = document.getElementById('ai-gen-progress-pct');
         const progLbl = document.getElementById('ai-gen-progress-label');
+        const genOverlay = document.getElementById('ai-generating-overlay');
+        const genOverlayTxt = document.getElementById('ai-generating-overlay-text');
 
         showAiStageNotice('', 'info');
         if (aiStageViewMode === 'compare') window.setAiStageViewMode('split');
 
         const shortModel = model.split('/').pop();
         progWrap?.classList.remove('hidden');
+        genOverlay?.classList.remove('hidden');
+        if (genOverlayTxt) genOverlayTxt.textContent = `Generating on Cloudflare (${shortModel})...`;
         if (progBar) progBar.style.width = '18%';
         if (progPct) progPct.textContent = '18%';
         if (progLbl) {
@@ -8692,6 +8708,7 @@ document.addEventListener('DOMContentLoaded', () => {
             logToConsole(`[Cloudflare AI Error] ${err.message}`, 'error');
         } finally {
             clearInterval(simTimer);
+            genOverlay?.classList.add('hidden');
             setTimeout(() => { progWrap?.classList.add('hidden'); }, 1400);
         }
     }
@@ -8732,6 +8749,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const progPct = document.getElementById('ai-gen-progress-pct');
         const progLbl = document.getElementById('ai-gen-progress-label');
         const cancelBtn = document.getElementById('btn-ai-cancel');
+        const genOverlay = document.getElementById('ai-generating-overlay');
+        const genOverlayTxt = document.getElementById('ai-generating-overlay-text');
 
         showAiStageNotice('', 'info');
         if (aiStageViewMode === 'compare') window.setAiStageViewMode('split');
@@ -8740,6 +8759,8 @@ document.addEventListener('DOMContentLoaded', () => {
         unslothLastPreviewSeq = -1;
         progWrap?.classList.remove('hidden');
         cancelBtn?.classList.remove('hidden');
+        genOverlay?.classList.remove('hidden');
+        if (genOverlayTxt) genOverlayTxt.textContent = 'Encoding reference on Unsloth GPU...';
         if (progBar) progBar.style.width = '5%';
         if (progPct) progPct.textContent = '5%';
         if (progLbl) {
@@ -8763,6 +8784,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (progLbl) {
                 progLbl.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${escapeHtml(phaseLabel + etaPart)}`;
             }
+            if (genOverlayTxt) genOverlayTxt.textContent = phaseLabel + etaPart;
 
             if (prog.preview && prog.preview.startsWith('data:image/') && prog.preview_seq !== unslothLastPreviewSeq) {
                 unslothLastPreviewSeq = prog.preview_seq;
@@ -8772,6 +8794,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const liveBadge = document.getElementById('ai-live-badge');
                 resEmpty?.classList.add('hidden');
                 resWrap?.classList.remove('hidden');
+                genOverlay?.classList.add('hidden');
                 liveBadge?.classList.remove('hidden');
                 if (resImg) resImg.src = prog.preview;
             }
@@ -9022,6 +9045,7 @@ document.addEventListener('DOMContentLoaded', () => {
             unslothIsGenerating = false;
             stopUnslothProgressPolling();
             cancelBtn?.classList.add('hidden');
+            genOverlay?.classList.add('hidden');
             setTimeout(() => {
                 if (!unslothIsGenerating) progWrap?.classList.add('hidden');
             }, 1400);

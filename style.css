@@ -6421,6 +6421,40 @@ html.live-snap-cursor-hidden * {
     display: none;
 }
 
+.ai-generating-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(7, 8, 15, 0.62);
+    backdrop-filter: blur(2px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 8px;
+    z-index: 3;
+}
+
+.ai-generating-overlay.hidden {
+    display: none;
+}
+
+.ai-generating-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    padding: 10px 16px;
+    border-radius: 999px;
+    background: rgba(15, 18, 34, 0.94);
+    border: 1px solid rgba(167, 139, 250, 0.55);
+    color: #f8fafc;
+    font-size: 12.5px;
+    font-weight: 600;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+}
+
+.ai-generating-pill i {
+    color: #22d3ee;
+}
+
 .ai-live-pulse {
     width: 8px;
     height: 8px;
