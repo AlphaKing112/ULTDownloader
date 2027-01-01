@@ -28,7 +28,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=5.1">
+    <link rel="stylesheet" href="style.css?v=5.3">
 </head>
 <body>
     <div class="app-container studio-app">
@@ -95,6 +95,13 @@
                     <button class="nav-tab" data-tab="tab-shorts-harvest" title="Bulk harvest YouTube Shorts from a channel">
                         <i class="fa-brands fa-youtube"></i>
                         <span>Shorts Harvester</span>
+                    </button>
+
+                    <div class="nav-group-label">Create &amp; AI</div>
+                    <button class="nav-tab" data-tab="tab-ai-image" title="AI Image Studio — Paste a Reference Image & Generate New Images via Local Unsloth Studio">
+                        <i class="fa-solid fa-palette"></i>
+                        <span>AI Image Studio</span>
+                        <span class="nav-ai-dot hidden" id="nav-unsloth-dot" title="Unsloth Studio Connected"></span>
                     </button>
 
                     <div class="nav-group-label">Edit &amp; Convert</div>
@@ -166,6 +173,7 @@
                                 <option value="tab-section-clipper" selected>✂️ VOD Clipper — Single Clip</option>
                                 <option value="tab-multi-section">📋 VOD Clipper — Batch Queue</option>
                                 <option value="tab-emote-fetcher">😂 VOD Emote Fetcher (Twitch Emote Studio)</option>
+                                <option value="tab-ai-image">🎨 AI Image Studio (Unsloth Reference &amp; Edit)</option>
                                 <option value="tab-quick-download">⚡ Quick 4K Video Downloader</option>
                                 <option value="tab-shorts-harvest">▶️ YouTube Shorts Harvester</option>
                                 <option value="tab-silence-cutter">🪄 Audio Silence Cutter</option>
@@ -956,6 +964,199 @@
                         </div>
                     </div>
 
+                    <!-- TAB 11: AI Image Studio (Local Unsloth Reference & Image Editing) -->
+                    <div class="tool-view" id="tab-ai-image">
+                        <p class="tool-description">Paste any reference image with <kbd>Ctrl+V</kbd>, describe the new image or edit you want, and generate it locally using <strong>Unsloth Studio</strong>.</p>
+
+                        <!-- Unsloth Connection Card -->
+                        <div class="unsloth-conn-card" id="unsloth-conn-card">
+                            <div class="unsloth-conn-top">
+                                <div class="unsloth-conn-status">
+                                    <span class="unsloth-status-dot checking" id="unsloth-status-dot"></span>
+                                    <div class="unsloth-conn-text">
+                                        <strong id="unsloth-status-title">Checking Unsloth Studio...</strong>
+                                        <span id="unsloth-status-sub">http://127.0.0.1:8888</span>
+                                    </div>
+                                </div>
+                                <div class="unsloth-conn-actions">
+                                    <button type="button" class="btn-icon" id="btn-unsloth-refresh" onclick="checkUnslothStatus(true)" title="Refresh Unsloth Connection & Loaded Model">
+                                        <i class="fa-solid fa-arrows-rotate"></i>
+                                    </button>
+                                    <button type="button" class="btn-icon" id="btn-unsloth-settings" onclick="toggleUnslothSettings()" title="Unsloth URL & Authentication Settings">
+                                        <i class="fa-solid fa-gear"></i>
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="unsloth-workflow-badges hidden" id="unsloth-workflow-badges"></div>
+
+                            <!-- Collapsible Connection & Auth Settings -->
+                            <div class="unsloth-settings-drawer hidden" id="unsloth-settings-drawer">
+                                <div class="unsloth-cloud-guide hidden" id="unsloth-cloud-guide">
+                                    <i class="fa-solid fa-cloud" style="color:#38bdf8;"></i>
+                                    <div>
+                                        <strong>Connected via Cloud Website:</strong> Your home PC's <code>127.0.0.1</code> isn't reachable from Render directly.
+                                        In <strong>Unsloth Studio → Settings → Remote &amp; LAN</strong> click <strong>Start</strong>, then paste the <code>https://...trycloudflare.com</code> URL below (or set <code>UNSLOTH_URL</code> + <code>UNSLOTH_API_KEY</code> in Render Env Vars for everyone).
+                                    </div>
+                                </div>
+
+                                <div class="form-group" style="margin-bottom: 10px;">
+                                    <label for="unsloth-url-input"><i class="fa-solid fa-server"></i> Unsloth Studio URL <small class="text-muted">(Local or Tunnel HTTPS)</small></label>
+                                    <div class="input-wrapper">
+                                        <input type="url" id="unsloth-url-input" value="http://127.0.0.1:8888" placeholder="http://127.0.0.1:8888 or https://xxxx.trycloudflare.com">
+                                        <button type="button" class="btn-fetch-title" onclick="openUnslothStudioWeb()" title="Open Unsloth Studio in browser to load/switch image models">
+                                            <i class="fa-solid fa-arrow-up-right-from-square"></i>
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <div class="unsloth-auth-tabs">
+                                    <button type="button" class="unsloth-auth-tab active" data-auth-mode="apikey" onclick="switchUnslothAuthMode('apikey')">
+                                        <i class="fa-solid fa-key"></i> API Key
+                                    </button>
+                                    <button type="button" class="unsloth-auth-tab" data-auth-mode="login" onclick="switchUnslothAuthMode('login')">
+                                        <i class="fa-solid fa-user-lock"></i> Studio Login
+                                    </button>
+                                </div>
+
+                                <!-- API Key Mode -->
+                                <div class="unsloth-auth-pane" id="unsloth-auth-apikey">
+                                    <div class="input-wrapper">
+                                        <input type="password" id="unsloth-apikey-input" placeholder="sk-unsloth-... (Unsloth → Settings → API & Deploy)" autocomplete="off">
+                                        <button type="button" class="btn-paste" onclick="pasteClipboard('unsloth-apikey-input')" title="Paste API Key">
+                                            <i class="fa-regular fa-clipboard"></i>
+                                        </button>
+                                    </div>
+                                    <div class="unsloth-auth-footer">
+                                        <span class="field-hint">Saved locally in your browser. Leave blank if <code>UNSLOTH_API_KEY</code> is set.</span>
+                                        <button type="button" class="btn btn-primary btn-sm" onclick="saveUnslothApiKeyAndConnect()">
+                                            <i class="fa-solid fa-plug"></i> Connect
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <!-- Username / Password Login Mode -->
+                                <div class="unsloth-auth-pane hidden" id="unsloth-auth-login">
+                                    <div class="form-row" style="gap: 8px; margin-bottom: 8px;">
+                                        <div class="input-wrapper flex-1">
+                                            <input type="text" id="unsloth-login-user" value="unsloth" placeholder="Username" autocomplete="username">
+                                        </div>
+                                        <div class="input-wrapper flex-1">
+                                            <input type="password" id="unsloth-login-pass" placeholder="Password" autocomplete="current-password">
+                                        </div>
+                                    </div>
+                                    <div class="unsloth-auth-footer">
+                                        <span class="field-hint">Signs into your local Unsloth Studio to fetch a session token.</span>
+                                        <button type="button" class="btn btn-primary btn-sm" id="btn-unsloth-login" onclick="loginToUnslothStudio()">
+                                            <i class="fa-solid fa-right-to-bracket"></i> Sign In
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Prompt Input -->
+                        <div class="form-group">
+                            <div class="label-with-val">
+                                <label for="ai-img-prompt"><i class="fa-solid fa-wand-magic-sparkles"></i> What do you want to make?</label>
+                                <span class="range-hint">Ctrl+Enter to Generate</span>
+                            </div>
+                            <textarea id="ai-img-prompt" class="ai-prompt-textarea" rows="4" placeholder="Describe your new image based on the pasted reference (e.g. 'Turn this into a viral YouTube thumbnail with cyberpunk neon lighting and dramatic glow', 'Put the subject in a futuristic racing suit on a neon track')..."></textarea>
+                            <div class="ai-prompt-chips">
+                                <button type="button" class="ai-prompt-chip" onclick="applyAiPromptPreset('Turn this into a high-impact viral YouTube thumbnail with dramatic cinematic rim lighting, ultra sharp details, vibrant contrast')">🔥 YT Thumbnail</button>
+                                <button type="button" class="ai-prompt-chip" onclick="applyAiPromptPreset('Reimagine this scene in a neon cyberpunk city at night with rain reflections, glowing purple and cyan lights, cinematic 8k')">🌃 Cyberpunk</button>
+                                <button type="button" class="ai-prompt-chip" onclick="applyAiPromptPreset('Redraw this exact subject in vibrant modern anime key-art style, clean lineart, dramatic lighting')">🎌 Anime Art</button>
+                                <button type="button" class="ai-prompt-chip" onclick="applyAiPromptPreset('Transform this into a stylized 3D Pixar-quality character render, soft studio key light, expressive details')">🧸 3D Render</button>
+                                <button type="button" class="ai-prompt-chip" onclick="applyAiPromptPreset('Keep the subject identical, replace the background with a clean dark streaming studio with subtle RGB glow')">🎙️ Studio BG</button>
+                            </div>
+                        </div>
+
+                        <!-- Mode & Aspect Ratio -->
+                        <div class="form-row">
+                            <div class="form-group flex-1">
+                                <label for="ai-img-workflow"><i class="fa-solid fa-diagram-project"></i> Reference Mode</label>
+                                <div class="select-wrapper">
+                                    <select id="ai-img-workflow" onchange="updateAiWorkflowControls()">
+                                        <option value="auto" selected>✨ Auto (Best for Model)</option>
+                                        <option value="reference">🎨 Reference (New Image)</option>
+                                        <option value="edit">✏️ Edit (Modify Image)</option>
+                                        <option value="img2img">🎚️ Img2Img (Strength Redraw)</option>
+                                        <option value="txt2img">📝 Text Only (Ignore Ref)</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="form-group flex-1">
+                                <label for="ai-img-size"><i class="fa-solid fa-expand"></i> Output Size</label>
+                                <div class="select-wrapper">
+                                    <select id="ai-img-size">
+                                        <option value="match" selected>📐 Match Reference Aspect</option>
+                                        <option value="1024x1024">1024 × 1024 (1:1 Square)</option>
+                                        <option value="1280x720">1280 × 720 (16:9 Thumbnail)</option>
+                                        <option value="720x1280">720 × 1280 (9:16 Vertical)</option>
+                                        <option value="896x1152">896 × 1152 (3:4 Portrait)</option>
+                                        <option value="768x768">768 × 768 (Fast 8GB GPU)</option>
+                                        <option value="512x512">512 × 512 (Ultra Fast Draft)</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Img2Img Strength Slider (always accessible, highlighted in Img2Img mode) -->
+                        <div class="form-group ai-strength-group" id="ai-strength-group">
+                            <div class="label-with-val">
+                                <label for="ai-img-strength"><i class="fa-solid fa-sliders"></i> Reference Redraw Strength <small class="text-muted">(Img2Img)</small></label>
+                                <strong id="ai-img-strength-val" style="color: var(--accent-cyan); font-size: 12px;">0.65 · Balanced</strong>
+                            </div>
+                            <input type="range" id="ai-img-strength" min="0.15" max="0.95" step="0.05" value="0.65" oninput="updateAiStrengthLabel()">
+                            <div class="ai-strength-ticks">
+                                <span>Keep Close (0.15)</span>
+                                <span>Balanced (0.65)</span>
+                                <span>Heavy Redraw (0.95)</span>
+                            </div>
+                        </div>
+
+                        <!-- Advanced Generation Controls (Collapsed by Default) -->
+                        <details class="ai-advanced-details">
+                            <summary><i class="fa-solid fa-sliders"></i> Advanced Controls (Negative Prompt, Steps, CFG, Seed)</summary>
+                            <div class="ai-advanced-body">
+                                <div class="form-group" style="margin-bottom: 10px;">
+                                    <label for="ai-img-negative">Negative Prompt <small class="text-muted">(if model supports)</small></label>
+                                    <input type="text" id="ai-img-negative" placeholder="blurry, low quality, distorted, watermark, extra fingers...">
+                                </div>
+                                <div class="form-row" style="gap: 8px; margin-bottom: 10px;">
+                                    <div class="form-group flex-1" style="margin-bottom: 0;">
+                                        <label for="ai-img-steps">Steps</label>
+                                        <input type="number" id="ai-img-steps" min="1" max="80" placeholder="Auto">
+                                    </div>
+                                    <div class="form-group flex-1" style="margin-bottom: 0;">
+                                        <label for="ai-img-guidance">Guidance</label>
+                                        <input type="number" id="ai-img-guidance" min="0" max="20" step="0.5" placeholder="Auto">
+                                    </div>
+                                    <div class="form-group flex-1" style="margin-bottom: 0;">
+                                        <label for="ai-img-batch">Count</label>
+                                        <div class="select-wrapper">
+                                            <select id="ai-img-batch">
+                                                <option value="1" selected>1 img</option>
+                                                <option value="2">2 imgs</option>
+                                                <option value="4">4 imgs</option>
+                                            </select>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="form-group" style="margin-bottom: 0;">
+                                    <label for="ai-img-seed">Seed <small class="text-muted">(-1 = random)</small></label>
+                                    <div class="input-wrapper">
+                                        <input type="number" id="ai-img-seed" value="-1" min="-1" placeholder="-1 (Random)">
+                                        <button type="button" class="btn-fetch-title" onclick="randomizeAiSeed()" title="Reset to Random Seed (-1)">
+                                            <i class="fa-solid fa-dice"></i>
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </details>
+
+                        <div class="ai-model-hint-box hidden" id="ai-model-hint-box"></div>
+                    </div>
+
                 </div>
 
                 <!-- Sticky Action Button Footer -->
@@ -1500,6 +1701,162 @@
                     <div class="emote-candidates-grid" id="emote-candidates-grid"></div>
                 </section>
 
+                <!-- AI Image Studio Hero Stage (Paste Reference → Prompt → Generate via Local Unsloth Studio) -->
+                <section class="panel ai-image-stage-card hidden" id="ai-image-stage-card">
+                    <div class="panel-header">
+                        <div class="header-title-group">
+                            <i class="fa-solid fa-palette header-icon" style="color:#a78bfa;"></i>
+                            <h2>AI Reference Image Studio</h2>
+                            <span class="ai-stage-engine-pill" id="ai-stage-model-pill">Unsloth Local</span>
+                        </div>
+                        <div class="ai-stage-header-actions">
+                            <div class="ai-view-toggle hidden" id="ai-view-toggle">
+                                <button type="button" class="ai-view-btn active" data-view="split" onclick="setAiStageViewMode('split')" title="Reference & Result Side-by-Side">
+                                    <i class="fa-solid fa-table-columns"></i> Split
+                                </button>
+                                <button type="button" class="ai-view-btn" data-view="compare" onclick="setAiStageViewMode('compare')" title="Interactive Before/After Slider">
+                                    <i class="fa-solid fa-sliders"></i> Compare
+                                </button>
+                                <button type="button" class="ai-view-btn" data-view="result" onclick="setAiStageViewMode('result')" title="Full Result View">
+                                    <i class="fa-solid fa-expand"></i> Result
+                                </button>
+                            </div>
+                            <button type="button" class="btn-cancel-download hidden" id="btn-ai-cancel" onclick="cancelUnslothGeneration()" title="Cancel active image generation">
+                                <i class="fa-solid fa-stop"></i> Stop
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Live Generation Progress Bar -->
+                    <div class="ai-gen-progress-wrap hidden" id="ai-gen-progress-wrap">
+                        <div class="ai-gen-progress-top">
+                            <span id="ai-gen-progress-label"><i class="fa-solid fa-spinner fa-spin"></i> Preparing Unsloth diffusion pipeline...</span>
+                            <strong id="ai-gen-progress-pct">0%</strong>
+                        </div>
+                        <div class="progress-bar-track">
+                            <div class="progress-bar-fill" id="ai-gen-progress-bar" style="width: 0%;"></div>
+                        </div>
+                    </div>
+
+                    <!-- Notice Banner (Workflow auto-fallback or setup hint) -->
+                    <div class="ai-stage-notice hidden" id="ai-stage-notice"></div>
+
+                    <!-- Split Workspace: Reference Paste Pane + Generated Result Pane -->
+                    <div class="ai-canvas-workspace view-split" id="ai-canvas-workspace">
+                        <!-- Left Pane: Reference Image Input -->
+                        <div class="ai-pane ai-ref-pane" id="ai-ref-pane">
+                            <div class="ai-pane-header">
+                                <span class="ai-pane-title"><i class="fa-regular fa-image"></i> Reference Image <small id="ai-ref-dim-badge" class="ai-dim-badge hidden"></small></span>
+                                <div class="ai-pane-tools">
+                                    <button type="button" class="ai-mini-btn" onclick="pasteAiRefFromClipboard()" title="Paste image from clipboard (Ctrl+V)">
+                                        <i class="fa-regular fa-clipboard"></i> Paste
+                                    </button>
+                                    <button type="button" class="ai-mini-btn" onclick="document.getElementById('ai-ref-file-input')?.click()" title="Upload image file">
+                                        <i class="fa-solid fa-upload"></i> Upload
+                                    </button>
+                                    <button type="button" class="ai-mini-btn" id="btn-ai-grab-vod-frame" onclick="grabVodFrameAsAiReference()" title="Capture current frame from the VOD Player as reference">
+                                        <i class="fa-solid fa-camera"></i> VOD Frame
+                                    </button>
+                                    <button type="button" class="ai-mini-btn danger hidden" id="btn-ai-clear-refs" onclick="clearAllAiReferences()" title="Clear reference image(s)">
+                                        <i class="fa-solid fa-trash-can"></i>
+                                    </button>
+                                </div>
+                            </div>
+
+                            <input type="file" id="ai-ref-file-input" accept="image/*" multiple class="hidden">
+
+                            <div class="ai-ref-dropzone" id="ai-ref-dropzone" tabindex="0">
+                                <div class="ai-ref-empty" id="ai-ref-empty">
+                                    <div class="ai-ref-empty-icon">
+                                        <i class="fa-regular fa-paste"></i>
+                                    </div>
+                                    <h4>Paste Reference Image (<kbd>Ctrl+V</kbd>)</h4>
+                                    <p>Copy any screenshot, photo, artwork, or thumbnail and press <strong>Ctrl+V</strong> anywhere on this tab — or drag &amp; drop a file here.</p>
+                                    <div class="ai-ref-empty-actions">
+                                        <button type="button" class="btn btn-secondary btn-sm" onclick="pasteAiRefFromClipboard()">
+                                            <i class="fa-regular fa-clipboard"></i> Paste Clipboard
+                                        </button>
+                                        <button type="button" class="btn btn-secondary btn-sm" onclick="document.getElementById('ai-ref-file-input')?.click()">
+                                            <i class="fa-solid fa-folder-open"></i> Choose File
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <div class="ai-ref-preview-wrap hidden" id="ai-ref-preview-wrap">
+                                    <img id="ai-ref-primary-img" alt="Primary reference image">
+                                </div>
+                            </div>
+
+                            <!-- Multi-Reference Strip (supports 1..4 references for Qwen-Image-2.1 / FLUX.2 / FLUX.3) -->
+                            <div class="ai-ref-strip hidden" id="ai-ref-strip"></div>
+                        </div>
+
+                        <!-- Right Pane: Generated Output Image -->
+                        <div class="ai-pane ai-result-pane" id="ai-result-pane">
+                            <div class="ai-pane-header">
+                                <span class="ai-pane-title"><i class="fa-solid fa-sparkles" style="color:#22d3ee;"></i> Generated Result <small id="ai-result-dim-badge" class="ai-dim-badge hidden"></small></span>
+                                <div class="ai-pane-tools" id="ai-result-tools">
+                                    <button type="button" class="ai-mini-btn hidden" id="btn-ai-use-as-ref" onclick="useGeneratedAsAiReference()" title="Use this generated image as your next reference for iterative edits">
+                                        <i class="fa-solid fa-arrow-left"></i> Use as Ref
+                                    </button>
+                                    <button type="button" class="ai-mini-btn hidden" id="btn-ai-copy-result" onclick="copyGeneratedAiImage()" title="Copy generated PNG to clipboard">
+                                        <i class="fa-regular fa-copy"></i> Copy
+                                    </button>
+                                    <button type="button" class="ai-mini-btn primary hidden" id="btn-ai-download-result" onclick="downloadGeneratedAiImage()" title="Save full-res PNG">
+                                        <i class="fa-solid fa-download"></i> Save PNG
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div class="ai-result-stage" id="ai-result-stage">
+                                <div class="ai-result-empty" id="ai-result-empty">
+                                    <div class="ai-result-empty-icon">
+                                        <i class="fa-solid fa-wand-magic-sparkles"></i>
+                                    </div>
+                                    <h4>Your New Image Appears Here</h4>
+                                    <p>1. Paste a reference image on the left<br>2. Describe what you want on the right<br>3. Click <strong>Generate Image</strong> — live denoising preview streams directly from Unsloth!</p>
+                                </div>
+
+                                <!-- Live Denoising Overlay / Final Generated Image -->
+                                <div class="ai-result-img-wrap hidden" id="ai-result-img-wrap">
+                                    <img id="ai-result-img" alt="Generated AI image" onclick="openAiLightbox()">
+                                    <div class="ai-live-badge hidden" id="ai-live-badge">
+                                        <span class="ai-live-pulse"></span> LIVE DENOISING PREVIEW
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Result Metadata Footer -->
+                            <div class="ai-result-meta hidden" id="ai-result-meta"></div>
+                        </div>
+                    </div>
+
+                    <!-- Interactive Before / After Comparison Slider (Visible in Compare View) -->
+                    <div class="ai-compare-container hidden" id="ai-compare-container">
+                        <div class="ai-compare-stage" id="ai-compare-stage">
+                            <img id="ai-compare-after" class="ai-compare-img" alt="Generated image">
+                            <div class="ai-compare-before-clip" id="ai-compare-before-clip" style="width: 50%;">
+                                <img id="ai-compare-before" class="ai-compare-img" alt="Reference image">
+                            </div>
+                            <div class="ai-compare-divider" id="ai-compare-divider" style="left: 50%;">
+                                <span class="ai-compare-knob"><i class="fa-solid fa-left-right"></i></span>
+                            </div>
+                            <span class="ai-compare-tag left">Reference</span>
+                            <span class="ai-compare-tag right">Generated</span>
+                            <input type="range" id="ai-compare-slider" class="ai-compare-range" min="0" max="100" value="50" oninput="updateAiCompareSlider(this.value)" aria-label="Before and after comparison slider">
+                        </div>
+                    </div>
+
+                    <!-- Session History Strip -->
+                    <div class="ai-history-section hidden" id="ai-history-section">
+                        <div class="ai-history-header">
+                            <span><i class="fa-solid fa-clock-rotate-left"></i> Session Generations (<span id="ai-history-count">0</span>)</span>
+                            <button type="button" class="ai-mini-btn" onclick="clearAiHistory()">Clear</button>
+                        </div>
+                        <div class="ai-history-strip" id="ai-history-strip"></div>
+                    </div>
+                </section>
+
                 <!-- Streamer Media Vault Panel (Wide Hero Grid) -->
                 <section class="panel channel-media-vault-panel hidden" id="channel-media-vault-panel">
                     <div class="panel-header">
@@ -1666,7 +2023,28 @@
         </div>
     </div>
 
+    <!-- AI Image Lightbox Modal -->
+    <div class="modal-overlay hidden" id="ai-lightbox-overlay" onclick="if(event.target === this) closeAiLightbox()">
+        <div class="ai-lightbox-card">
+            <button type="button" class="btn-icon ai-lightbox-close" onclick="closeAiLightbox()" title="Close Fullscreen Preview">
+                <i class="fa-solid fa-xmark"></i>
+            </button>
+            <img id="ai-lightbox-img" alt="Full resolution generated image">
+            <div class="ai-lightbox-footer">
+                <span id="ai-lightbox-caption"></span>
+                <div style="display:flex; gap:8px;">
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="useGeneratedAsAiReference(); closeAiLightbox();">
+                        <i class="fa-solid fa-arrow-left"></i> Use as Reference
+                    </button>
+                    <button type="button" class="btn btn-primary btn-sm" onclick="downloadGeneratedAiImage()">
+                        <i class="fa-solid fa-download"></i> Download PNG
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-    <script src="app.js?v=6.1"></script>
+    <script src="app.js?v=6.3"></script>
 </body>
 </html>

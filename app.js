@@ -136,6 +136,13 @@ document.addEventListener('DOMContentLoaded', () => {
             icon: 'fa-regular fa-face-laugh-squint',
             btnText: 'Scan VOD for Emote Faces',
             tip: 'Scans VOD frames for peak facial expressions using MediaPipe 52-Blendshapes and exports Twitch emotes.'
+        },
+        'tab-ai-image': {
+            title: 'AI Image Studio',
+            optionBadge: 'Unsloth Local',
+            icon: 'fa-solid fa-palette',
+            btnText: 'Generate Image with Unsloth',
+            tip: 'Paste a reference image (Ctrl+V), describe what you want, and generate a new image locally via Unsloth Studio.'
         }
     };
 
@@ -171,6 +178,13 @@ document.addEventListener('DOMContentLoaded', () => {
         } else if (activeTabId === 'tab-yt-tags') {
             const mode = document.querySelector('input[name="analysis-mode"]:checked')?.value || 'tags';
             btnLabel = mode === 'transcript' ? 'Generate AI Transcript' : 'Extract Tags & Metadata';
+        } else if (activeTabId === 'tab-ai-image') {
+            const wf = document.getElementById('ai-img-workflow')?.value || 'auto';
+            const hasRef = Array.isArray(window.__aiReferences) && window.__aiReferences.length > 0;
+            if (!hasRef || wf === 'txt2img') btnLabel = 'Generate Image (Text Only)';
+            else if (wf === 'edit') btnLabel = 'Edit Reference Image';
+            else if (wf === 'img2img') btnLabel = 'Redraw Reference Image';
+            else btnLabel = 'Generate From Reference';
         }
         actionBtn.querySelector('span').textContent = btnLabel;
     }
@@ -179,7 +193,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const emptyStage = document.getElementById('media-stage-empty');
         if (!emptyStage) return;
         const playerVisible = Boolean(mediaPlayerCard && !mediaPlayerCard.classList.contains('hidden'));
-        emptyStage.classList.toggle('hidden', playerVisible);
+        const isAiStage = activeTabId === 'tab-ai-image';
+        emptyStage.classList.toggle('hidden', playerVisible || isAiStage);
     }
 
     function updateBatchQueueBadges() {
@@ -343,6 +358,14 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                 }
             }
+        }
+
+        const aiStageCard = document.getElementById('ai-image-stage-card');
+        if (aiStageCard) {
+            aiStageCard.classList.toggle('hidden', activeTabId !== 'tab-ai-image');
+        }
+        if (activeTabId === 'tab-ai-image' && typeof window.onAiImageTabActivated === 'function') {
+            window.onAiImageTabActivated();
         }
 
         const meta = tabMetadata[activeTabId];
@@ -2043,6 +2066,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 const cam = document.getElementById('emote-cam-region')?.value || 'full';
                 const budget = document.getElementById('emote-frame-budget')?.value || '60';
                 cmd = `POST /api/emote-sample-frames { url: "${url}", scope: "${scope}", range: "${start}-${end}", camRegion: "${cam}", maxFrames: ${budget} } -> Browser MediaPipe 52-Blendshapes`;
+                break;
+            }
+
+            case 'tab-ai-image': {
+                const baseUrl = (document.getElementById('unsloth-url-input')?.value.trim() || 'http://127.0.0.1:8888').replace(/\/+$/, '');
+                const prompt = (document.getElementById('ai-img-prompt')?.value.trim() || '<YOUR_PROMPT>').replace(/"/g, '\\"');
+                const wf = document.getElementById('ai-img-workflow')?.value || 'auto';
+                const size = document.getElementById('ai-img-size')?.value || 'match';
+                const refCount = Array.isArray(window.__aiReferences) ? window.__aiReferences.length : 0;
+                cmd = `curl -X POST "${baseUrl}/api/inference/images/generate" -H "Authorization: Bearer <UNSLOTH_KEY>" -H "Content-Type: application/json" -d '{"prompt":"${prompt}","workflow":"${wf}","size":"${size}","reference_images":${refCount}}'`;
                 break;
             }
         }
@@ -5747,6 +5780,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 return;
             }
 
+            if (activeTabId === 'tab-ai-image') {
+                await generateAiImageWithUnsloth();
+                resetExecutionState();
+                return;
+            }
+
             if (activeTabId === 'tab-yt-thumbnail') {
                 const url = document.getElementById('thumb-url')?.value.trim();
 
@@ -7115,12 +7154,17 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     // --- Backend Health Check ---
+    let serverIsCloud = false;
+    let serverUnslothEnvConfigured = false;
+
     async function checkBackendHealth() {
         try {
             const res = await fetch('/api/health');
             if (res.ok) {
                 const data = await res.json().catch(() => ({}));
                 isServerConnected = true;
+                serverIsCloud = Boolean(data && data.isCloud);
+                serverUnslothEnvConfigured = Boolean(data && data.unslothConfigured);
                 backendStatusIndicator.className = 'status-indicator online';
                 backendStatusText.textContent = 'Backend Online';
                 if (data && data.gpuEncoder) {
@@ -7142,7 +7186,1154 @@ document.addEventListener('DOMContentLoaded', () => {
         backendStatusText.textContent = 'Standalone Client';
     }
 
-    checkBackendHealth();
+    // =========================================================================
+    // AI IMAGE STUDIO (Local Unsloth Reference & Image Editing Engine)
+    // =========================================================================
+    const AI_REF_MAX_COUNT = 4;
+    let aiReferences = []; // [{ id, dataUrl, width, height, label }]
+    window.__aiReferences = aiReferences;
+    let aiHistory = []; // [{ id, dataUrl, width, height, seed, steps, guidance, model, workflow, prompt, elapsedMs, refDataUrl }]
+    let aiCurrentResult = null;
+    let aiStageViewMode = 'split';
+    let unslothStatusState = {
+        checked: false,
+        reachable: false,
+        authenticated: false,
+        loaded: false,
+        model: '',
+        family: '',
+        workflows: [],
+        generationDefaults: null,
+        supportsLivePreview: true,
+        promptHint: ''
+    };
+    let unslothProgressPollTimer = null;
+    let unslothIsGenerating = false;
+    let unslothLastPreviewSeq = -1;
+
+    function getUnslothConfig() {
+        const urlEl = document.getElementById('unsloth-url-input');
+        const keyEl = document.getElementById('unsloth-apikey-input');
+        let rawUrl = (urlEl?.value.trim() || localStorage.getItem('ult_unsloth_url') || '').replace(/\/+$/, '');
+        const isDefaultLocal = !rawUrl || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(rawUrl);
+        // On Render cloud when UNSLOTH_URL is configured on the server, pass '' so server env var takes over cleanly
+        const url = (serverIsCloud && serverUnslothEnvConfigured && isDefaultLocal)
+            ? ''
+            : (rawUrl || (serverIsCloud ? '' : 'http://127.0.0.1:8888'));
+        const apiKey = (keyEl?.value.trim() || localStorage.getItem('ult_unsloth_token') || '').trim();
+        return { unslothUrl: url, apiKey };
+    }
+
+    function restoreUnslothSavedConfig() {
+        try {
+            const savedUrl = localStorage.getItem('ult_unsloth_url');
+            const savedKey = localStorage.getItem('ult_unsloth_token');
+            const urlEl = document.getElementById('unsloth-url-input');
+            const keyEl = document.getElementById('unsloth-apikey-input');
+            if (savedUrl && urlEl) urlEl.value = savedUrl;
+            if (savedKey && keyEl) keyEl.value = savedKey;
+        } catch (e) {}
+    }
+
+    function showAiStageNotice(message, type = 'warn') {
+        const el = document.getElementById('ai-stage-notice');
+        if (!el) return;
+        if (!message) {
+            el.classList.add('hidden');
+            el.textContent = '';
+            return;
+        }
+        el.className = `ai-stage-notice ${type}`;
+        el.innerHTML = message;
+    }
+
+    window.toggleUnslothSettings = function(forceOpen = null) {
+        const drawer = document.getElementById('unsloth-settings-drawer');
+        if (!drawer) return;
+        if (forceOpen === true) drawer.classList.remove('hidden');
+        else if (forceOpen === false) drawer.classList.add('hidden');
+        else drawer.classList.toggle('hidden');
+    };
+
+    window.switchUnslothAuthMode = function(mode) {
+        document.querySelectorAll('.unsloth-auth-tab').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.authMode === mode);
+        });
+        document.getElementById('unsloth-auth-apikey')?.classList.toggle('hidden', mode !== 'apikey');
+        document.getElementById('unsloth-auth-login')?.classList.toggle('hidden', mode !== 'login');
+    };
+
+    window.openUnslothStudioWeb = function() {
+        const { unslothUrl } = getUnslothConfig();
+        if (/^https?:\/\//i.test(unslothUrl)) {
+            window.open(unslothUrl, '_blank', 'noopener');
+        }
+    };
+
+    window.saveUnslothApiKeyAndConnect = async function() {
+        const urlVal = (document.getElementById('unsloth-url-input')?.value.trim() || 'http://127.0.0.1:8888').replace(/\/+$/, '');
+        const keyVal = (document.getElementById('unsloth-apikey-input')?.value.trim() || '');
+        try {
+            localStorage.setItem('ult_unsloth_url', urlVal);
+            if (keyVal) localStorage.setItem('ult_unsloth_token', keyVal);
+            else localStorage.removeItem('ult_unsloth_token');
+        } catch (e) {}
+        await window.checkUnslothStatus(true);
+    };
+
+    window.loginToUnslothStudio = async function() {
+        const { unslothUrl } = getUnslothConfig();
+        const username = document.getElementById('unsloth-login-user')?.value.trim() || 'unsloth';
+        const password = document.getElementById('unsloth-login-pass')?.value || '';
+        const btn = document.getElementById('btn-unsloth-login');
+        if (!password) {
+            showAiStageNotice('Enter your Unsloth Studio password to sign in.', 'error');
+            return;
+        }
+        const origHtml = btn ? btn.innerHTML : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Signing in...';
+        }
+        try {
+            const res = await fetch('/api/unsloth/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ unslothUrl, username, password })
+            });
+            const data = await res.json();
+            if (!data || !data.success || !data.accessToken) {
+                throw new Error(data?.error || 'Login failed');
+            }
+            const keyInput = document.getElementById('unsloth-apikey-input');
+            if (keyInput) keyInput.value = data.accessToken;
+            const passInput = document.getElementById('unsloth-login-pass');
+            if (passInput) passInput.value = '';
+            try {
+                localStorage.setItem('ult_unsloth_url', unslothUrl);
+                localStorage.setItem('ult_unsloth_token', data.accessToken);
+            } catch (e) {}
+            logToConsole('[Unsloth Studio] Signed in successfully and stored session token.', 'success');
+            showAiStageNotice('', 'info');
+            await window.checkUnslothStatus(true);
+        } catch (err) {
+            logToConsole(`[Unsloth Login Error] ${err.message}`, 'error');
+            showAiStageNotice(`<strong>Unsloth sign-in failed:</strong> ${escapeHtml(err.message)}`, 'error');
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = origHtml;
+            }
+        }
+    };
+
+    function renderUnslothStatusUI() {
+        const card = document.getElementById('unsloth-conn-card');
+        const dot = document.getElementById('unsloth-status-dot');
+        const titleEl = document.getElementById('unsloth-status-title');
+        const subEl = document.getElementById('unsloth-status-sub');
+        const wfWrap = document.getElementById('unsloth-workflow-badges');
+        const navDot = document.getElementById('nav-unsloth-dot');
+        const stagePill = document.getElementById('ai-stage-model-pill');
+        const hintBox = document.getElementById('ai-model-hint-box');
+        if (!card || !dot || !titleEl || !subEl) return;
+
+        card.classList.remove('connected', 'auth-needed', 'offline');
+        dot.classList.remove('checking', 'online', 'warn', 'offline');
+        if (navDot) navDot.classList.remove('hidden', 'warn');
+
+        const st = unslothStatusState;
+        const cloudGuide = document.getElementById('unsloth-cloud-guide');
+        if (cloudGuide) {
+            cloudGuide.classList.toggle('hidden', !(st.isCloud || serverIsCloud) || st.authenticated);
+        }
+
+        if (!st.reachable) {
+            card.classList.add(st.needsTunnel ? 'auth-needed' : 'offline');
+            dot.classList.add(st.needsTunnel ? 'warn' : 'offline');
+            if (navDot) {
+                if (st.needsTunnel) navDot.classList.add('warn');
+                else navDot.classList.add('hidden');
+            }
+            if (st.needsTunnel) {
+                titleEl.textContent = 'Cloud Site · Paste Unsloth Tunnel URL';
+                subEl.textContent = 'Unsloth Studio → Settings → Remote & LAN → Start';
+                if (stagePill) stagePill.textContent = 'Tunnel Setup Needed';
+            } else {
+                titleEl.textContent = 'Unsloth Studio Offline';
+                subEl.textContent = `Start Unsloth Studio at ${st.baseUrl || '127.0.0.1:8888'}`;
+                if (stagePill) stagePill.textContent = 'Unsloth Offline';
+            }
+            if (wfWrap) { wfWrap.classList.add('hidden'); wfWrap.innerHTML = ''; }
+            if (hintBox) hintBox.classList.add('hidden');
+            return;
+        }
+
+        if (!st.authenticated) {
+            card.classList.add('auth-needed');
+            dot.classList.add('warn');
+            if (navDot) navDot.classList.add('warn');
+            titleEl.textContent = 'Unsloth Running · Connect Key / Login';
+            subEl.textContent = `${st.baseUrl || 'http://127.0.0.1:8888'} (Auth required)`;
+            if (wfWrap) { wfWrap.classList.add('hidden'); wfWrap.innerHTML = ''; }
+            if (stagePill) stagePill.textContent = 'Unsloth Auth Needed';
+            if (hintBox) hintBox.classList.add('hidden');
+            if (st.defaultUsername) {
+                const userEl = document.getElementById('unsloth-login-user');
+                if (userEl && !userEl.value) userEl.value = st.defaultUsername;
+            }
+            return;
+        }
+
+        card.classList.add('connected');
+        dot.classList.add(st.loaded ? 'online' : 'warn');
+        if (navDot && !st.loaded) navDot.classList.add('warn');
+
+        if (st.loaded) {
+            const shortModel = (st.model || 'Image Model Loaded').split('/').pop();
+            const quant = st.ggufVariant ? ` (${st.ggufVariant})` : '';
+            titleEl.textContent = `${shortModel}${quant}`;
+            subEl.textContent = `Connected · ${st.family || st.engine || 'Diffusion'} on ${st.device || 'GPU'}`;
+            if (stagePill) stagePill.textContent = `${shortModel}${quant}`;
+
+            if (wfWrap) {
+                const wfs = Array.isArray(st.workflows) ? st.workflows : [];
+                const badges = [];
+                if (wfs.includes('reference')) badges.push('<span class="unsloth-wf-pill supported">✓ Reference</span>');
+                if (wfs.includes('edit')) badges.push('<span class="unsloth-wf-pill supported">✓ Edit</span>');
+                if (wfs.includes('img2img')) badges.push('<span class="unsloth-wf-pill supported">✓ Img2Img</span>');
+                if (st.supportsLivePreview) badges.push('<span class="unsloth-wf-pill">⚡ Live Preview</span>');
+                if (st.generationDefaults?.steps) badges.push(`<span class="unsloth-wf-pill">${st.generationDefaults.steps} steps default</span>`);
+                wfWrap.innerHTML = badges.join('');
+                wfWrap.classList.toggle('hidden', badges.length === 0);
+            }
+
+            const stepsInput = document.getElementById('ai-img-steps');
+            const guidanceInput = document.getElementById('ai-img-guidance');
+            if (stepsInput && st.generationDefaults?.steps) {
+                stepsInput.placeholder = `Auto (${st.generationDefaults.steps})`;
+            }
+            if (guidanceInput && st.generationDefaults?.guidance !== undefined) {
+                guidanceInput.placeholder = `Auto (${st.generationDefaults.guidance})`;
+            }
+            if (hintBox) {
+                if (st.promptHint) {
+                    hintBox.innerHTML = `<i class="fa-solid fa-lightbulb" style="color:#22d3ee;"></i> <strong>Model Tip:</strong> ${escapeHtml(st.promptHint)}`;
+                    hintBox.classList.remove('hidden');
+                } else {
+                    hintBox.classList.add('hidden');
+                }
+            }
+        } else {
+            titleEl.textContent = 'Connected · No Image Model Loaded';
+            subEl.textContent = 'Open Unsloth Studio → Images to load FLUX.2-klein-4B GGUF';
+            if (stagePill) stagePill.textContent = 'No Model Loaded';
+            if (wfWrap) {
+                wfWrap.innerHTML = `<button type="button" class="ai-mini-btn primary" onclick="openUnslothStudioWeb()"><i class="fa-solid fa-arrow-up-right-from-square"></i> Load Model in Unsloth Studio</button>`;
+                wfWrap.classList.remove('hidden');
+            }
+            if (hintBox) hintBox.classList.add('hidden');
+        }
+        window.updateAiWorkflowControls();
+    }
+
+    window.checkUnslothStatus = async function(explicit = false) {
+        const { unslothUrl, apiKey } = getUnslothConfig();
+        const refreshBtn = document.getElementById('btn-unsloth-refresh');
+        if (refreshBtn && explicit) {
+            refreshBtn.querySelector('i')?.classList.add('fa-spin');
+        }
+        try {
+            const res = await fetch('/api/unsloth/status', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(apiKey ? { 'x-unsloth-token': apiKey } : {})
+                },
+                body: JSON.stringify({ unslothUrl })
+            });
+            const data = await res.json();
+            unslothStatusState = {
+                checked: true,
+                reachable: Boolean(data?.reachable),
+                isCloud: Boolean(data?.isCloud || serverIsCloud),
+                needsTunnel: Boolean(data?.needsTunnel),
+                authenticated: Boolean(data?.authenticated),
+                loaded: Boolean(data?.loaded),
+                baseUrl: data?.baseUrl || unslothUrl,
+                defaultUsername: data?.defaultUsername || 'unsloth',
+                model: data?.model || '',
+                family: data?.family || '',
+                ggufVariant: data?.ggufVariant || '',
+                engine: data?.engine || '',
+                device: data?.device || '',
+                workflows: Array.isArray(data?.workflows) ? data.workflows : [],
+                generationDefaults: data?.generationDefaults || null,
+                supportsNegativePrompt: data?.supportsNegativePrompt !== false,
+                supportsGuidance: data?.supportsGuidance !== false,
+                supportsLivePreview: Boolean(data?.supportsLivePreview),
+                promptHint: data?.promptHint || '',
+                error: data?.error || ''
+            };
+            renderUnslothStatusUI();
+
+            if (activeTabId === 'tab-ai-image') {
+                if (unslothStatusState.needsTunnel) {
+                    window.toggleUnslothSettings(true);
+                    if (explicit && unslothStatusState.error) {
+                        showAiStageNotice(escapeHtml(unslothStatusState.error), 'info');
+                    }
+                } else if (unslothStatusState.reachable && !unslothStatusState.authenticated) {
+                    window.toggleUnslothSettings(true);
+                    if (explicit && unslothStatusState.error) {
+                        showAiStageNotice(escapeHtml(unslothStatusState.error), 'warn');
+                    }
+                } else if (unslothStatusState.authenticated) {
+                    if (explicit) window.toggleUnslothSettings(false);
+                    if (!unslothStatusState.loaded) {
+                        showAiStageNotice('Unsloth Studio is connected! Open <strong>Unsloth Studio → Images</strong> and load a diffusion model (best for 8GB GPUs: <code>FLUX.2-klein-4B</code> GGUF or <code>Z-Image-Turbo</code> GGUF), then hit Refresh.', 'info');
+                    } else {
+                        showAiStageNotice('', 'info');
+                    }
+                } else if (explicit && unslothStatusState.error) {
+                    showAiStageNotice(escapeHtml(unslothStatusState.error), 'error');
+                }
+            }
+        } catch (err) {
+            unslothStatusState.checked = true;
+            unslothStatusState.reachable = false;
+            unslothStatusState.authenticated = false;
+            renderUnslothStatusUI();
+            if (explicit) {
+                logToConsole(`[Unsloth Status Error] ${err.message}`, 'error');
+            }
+        } finally {
+            if (refreshBtn) refreshBtn.querySelector('i')?.classList.remove('fa-spin');
+        }
+    };
+
+    window.onAiImageTabActivated = function() {
+        if (!unslothStatusState.checked || !unslothStatusState.authenticated) {
+            window.checkUnslothStatus(false);
+        }
+        window.updateAiWorkflowControls();
+        updateActionBtnForTab();
+    };
+
+    window.applyAiPromptPreset = function(text) {
+        const area = document.getElementById('ai-img-prompt');
+        if (!area) return;
+        area.value = text;
+        area.focus();
+        updateGeneratedCommand();
+    };
+
+    window.updateAiStrengthLabel = function() {
+        const slider = document.getElementById('ai-img-strength');
+        const label = document.getElementById('ai-img-strength-val');
+        if (!slider || !label) return;
+        const v = parseFloat(slider.value) || 0.65;
+        let tag = 'Balanced';
+        if (v <= 0.35) tag = 'Keep Close';
+        else if (v <= 0.55) tag = 'Subtle Change';
+        else if (v >= 0.80) tag = 'Heavy Redraw';
+        label.textContent = `${v.toFixed(2)} · ${tag}`;
+    };
+
+    window.updateAiWorkflowControls = function() {
+        const wf = document.getElementById('ai-img-workflow')?.value || 'auto';
+        const strengthGroup = document.getElementById('ai-strength-group');
+        if (strengthGroup) {
+            const wfs = unslothStatusState.workflows || [];
+            const usesNativeRefOrEdit = (wf === 'reference' || wf === 'edit') ||
+                (wf === 'auto' && (wfs.includes('reference') || wfs.includes('edit')));
+            strengthGroup.classList.toggle('dimmed', wf === 'txt2img' || usesNativeRefOrEdit);
+        }
+        updateActionBtnForTab();
+        updateGeneratedCommand();
+    };
+
+    window.randomizeAiSeed = function() {
+        const seedEl = document.getElementById('ai-img-seed');
+        if (seedEl) seedEl.value = '-1';
+    };
+
+    function normalizeImageToRefEntry(srcDataUrl, label = '') {
+        return new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => {
+                const MAX_SIDE = serverIsCloud ? 1536 : 2048;
+                let w = img.naturalWidth || img.width;
+                let h = img.naturalHeight || img.height;
+                if (!w || !h) return reject(new Error('Invalid image dimensions'));
+
+                let targetW = w;
+                let targetH = h;
+                if (Math.max(w, h) > MAX_SIDE) {
+                    const scale = MAX_SIDE / Math.max(w, h);
+                    targetW = Math.max(16, Math.round(w * scale));
+                    targetH = Math.max(16, Math.round(h * scale));
+                }
+
+                const canvas = document.createElement('canvas');
+                canvas.width = targetW;
+                canvas.height = targetH;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(img, 0, 0, targetW, targetH);
+
+                // Keep uploads crisp & tunnel/Render-friendly (use high-quality JPEG when PNG > 1.5MB)
+                let outUrl = canvas.toDataURL('image/png');
+                if (outUrl.length > 2 * 1024 * 1024) {
+                    outUrl = canvas.toDataURL('image/jpeg', 0.92);
+                }
+                resolve({
+                    id: `ref_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                    dataUrl: outUrl,
+                    width: targetW,
+                    height: targetH,
+                    label: label || 'Reference'
+                });
+            };
+            img.onerror = () => reject(new Error('Could not decode pasted image'));
+            img.src = srcDataUrl;
+        });
+    }
+
+    function readBlobAsDataUrl(blob) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(new Error('Failed to read image blob'));
+            reader.readAsDataURL(blob);
+        });
+    }
+
+    async function addAiReferenceFromBlob(blob, { replacePrimary = false, label = '' } = {}) {
+        if (!blob) return;
+        const rawDataUrl = typeof blob === 'string' ? blob : await readBlobAsDataUrl(blob);
+        const entry = await normalizeImageToRefEntry(rawDataUrl, label);
+        if (replacePrimary || aiReferences.length === 0) {
+            if (replacePrimary) aiReferences = [entry];
+            else aiReferences.push(entry);
+        } else if (aiReferences.length < AI_REF_MAX_COUNT) {
+            aiReferences.push(entry);
+        } else {
+            aiReferences[0] = entry;
+        }
+        window.__aiReferences = aiReferences;
+        renderAiReferencePane();
+        updateActionBtnForTab();
+        updateGeneratedCommand();
+        logToConsole(`[AI Image Studio] Loaded reference image (${entry.width}×${entry.height}, total refs: ${aiReferences.length}).`, 'success');
+    }
+
+    function renderAiReferencePane() {
+        const dropzone = document.getElementById('ai-ref-dropzone');
+        const emptyEl = document.getElementById('ai-ref-empty');
+        const previewWrap = document.getElementById('ai-ref-preview-wrap');
+        const primaryImg = document.getElementById('ai-ref-primary-img');
+        const dimBadge = document.getElementById('ai-ref-dim-badge');
+        const clearBtn = document.getElementById('btn-ai-clear-refs');
+        const strip = document.getElementById('ai-ref-strip');
+
+        const hasRef = aiReferences.length > 0;
+        dropzone?.classList.toggle('has-image', hasRef);
+        emptyEl?.classList.toggle('hidden', hasRef);
+        previewWrap?.classList.toggle('hidden', !hasRef);
+        clearBtn?.classList.toggle('hidden', !hasRef);
+
+        if (!hasRef) {
+            if (primaryImg) primaryImg.removeAttribute('src');
+            if (dimBadge) dimBadge.classList.add('hidden');
+            if (strip) { strip.classList.add('hidden'); strip.innerHTML = ''; }
+            syncAiCompareImages();
+            return;
+        }
+
+        const primary = aiReferences[0];
+        if (primaryImg) primaryImg.src = primary.dataUrl;
+        if (dimBadge) {
+            dimBadge.textContent = `${primary.width}×${primary.height}`;
+            dimBadge.classList.remove('hidden');
+        }
+
+        if (strip) {
+            const thumbsHtml = aiReferences.map((ref, idx) => `
+                <div class="ai-ref-thumb ${idx === 0 ? 'primary' : ''}" onclick="promoteAiReference(${idx})" title="Click to make Primary Reference (#${idx + 1}: ${ref.width}×${ref.height})">
+                    <img src="${ref.dataUrl}" alt="Reference ${idx + 1}">
+                    <span class="ai-ref-thumb-tag">${idx === 0 ? 'Main' : '#' + (idx + 1)}</span>
+                    <button type="button" class="ai-ref-thumb-rm" onclick="event.stopPropagation(); removeAiReference(${idx})" title="Remove reference">&times;</button>
+                </div>
+            `).join('');
+            const addTile = aiReferences.length < AI_REF_MAX_COUNT
+                ? `<button type="button" class="ai-ref-add-tile" onclick="document.getElementById('ai-ref-file-input')?.click()" title="Add another reference image (up to ${AI_REF_MAX_COUNT})"><i class="fa-solid fa-plus"></i><span>Add Ref</span></button>`
+                : '';
+            strip.innerHTML = thumbsHtml + addTile;
+            strip.classList.remove('hidden');
+        }
+        syncAiCompareImages();
+    }
+
+    window.promoteAiReference = function(idx) {
+        if (idx <= 0 || idx >= aiReferences.length) return;
+        const [picked] = aiReferences.splice(idx, 1);
+        aiReferences.unshift(picked);
+        window.__aiReferences = aiReferences;
+        renderAiReferencePane();
+    };
+
+    window.removeAiReference = function(idx) {
+        if (idx < 0 || idx >= aiReferences.length) return;
+        aiReferences.splice(idx, 1);
+        window.__aiReferences = aiReferences;
+        renderAiReferencePane();
+        updateActionBtnForTab();
+        updateGeneratedCommand();
+    };
+
+    window.clearAllAiReferences = function() {
+        aiReferences = [];
+        window.__aiReferences = aiReferences;
+        renderAiReferencePane();
+        updateActionBtnForTab();
+        updateGeneratedCommand();
+    };
+
+    window.pasteAiRefFromClipboard = async function() {
+        if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
+            showAiStageNotice('Click anywhere on this page and press <strong>Ctrl+V</strong> to paste your copied image.', 'info');
+            document.getElementById('ai-ref-dropzone')?.focus();
+            return;
+        }
+        try {
+            const items = await navigator.clipboard.read();
+            let found = false;
+            for (const item of items) {
+                const imgType = item.types.find(t => t.startsWith('image/'));
+                if (imgType) {
+                    const blob = await item.getType(imgType);
+                    await addAiReferenceFromBlob(blob, { label: 'Clipboard' });
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                showAiStageNotice('No image found in your clipboard. Copy an image or take a screenshot, then press <strong>Ctrl+V</strong>.', 'warn');
+            } else {
+                showAiStageNotice('', 'info');
+            }
+        } catch (err) {
+            showAiStageNotice('Press <strong>Ctrl+V</strong> directly to paste your copied image (browser blocked automatic clipboard read).', 'info');
+            document.getElementById('ai-ref-dropzone')?.focus();
+        }
+    };
+
+    window.grabVodFrameAsAiReference = async function() {
+        const html5Video = document.getElementById('direct-html5-player');
+        if (html5Video && html5Video.readyState >= 2 && html5Video.videoWidth > 0) {
+            try {
+                const c = document.createElement('canvas');
+                c.width = html5Video.videoWidth;
+                c.height = html5Video.videoHeight;
+                c.getContext('2d').drawImage(html5Video, 0, 0, c.width, c.height);
+                const dataUrl = c.toDataURL('image/png');
+                await addAiReferenceFromBlob(dataUrl, { label: 'VOD Frame' });
+                showAiStageNotice('', 'info');
+                return;
+            } catch (e) {}
+        }
+
+        const url = getPreferredActiveUrl();
+        if (!url || !/^https?:\/\//i.test(url)) {
+            showAiStageNotice('Load a YouTube, Twitch, or Kick video in the VOD Clipper first to grab a frame — or just paste any image with <strong>Ctrl+V</strong>!', 'info');
+            return;
+        }
+
+        const btn = document.getElementById('btn-ai-grab-vod-frame');
+        const origHtml = btn ? btn.innerHTML : '';
+        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Grabbing...'; }
+        try {
+            const curSec = Math.floor(getPlayerCurrentTime() || parseTimestampToSeconds(document.getElementById('section-start')?.value) || 0);
+            const tsStr = formatSecondsToHHMMSS(curSec);
+            const res = await fetch('/api/fetch-thumbnail', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url, timestamp: tsStr, format: 'png' })
+            });
+            const data = await res.json();
+            if (!data || !data.success || !data.thumbnailUrl) {
+                throw new Error(data?.error || 'Could not capture VOD frame');
+            }
+            await addAiReferenceFromBlob(data.thumbnailUrl, { label: `VOD ${tsStr}` });
+            showAiStageNotice('', 'info');
+        } catch (err) {
+            showAiStageNotice(`Could not grab VOD frame: ${escapeHtml(err.message)}`, 'error');
+            logToConsole(`[AI Image Studio] VOD frame grab failed: ${err.message}`, 'error');
+        } finally {
+            if (btn) { btn.disabled = false; btn.innerHTML = origHtml; }
+        }
+    };
+
+    function computeAiOutputDimensions() {
+        const preset = document.getElementById('ai-img-size')?.value || 'match';
+        if (preset !== 'match' && /^\d+x\d+$/i.test(preset)) {
+            const [w, h] = preset.split('x').map(n => parseInt(n, 10));
+            return { width: w, height: h };
+        }
+        if (aiReferences.length > 0) {
+            const { width: rw, height: rh } = aiReferences[0];
+            const targetArea = 1024 * 1024;
+            let scale = Math.sqrt(targetArea / Math.max(1, rw * rh));
+            let w = Math.round((rw * scale) / 16) * 16;
+            let h = Math.round((rh * scale) / 16) * 16;
+            const maxDim = 1280;
+            if (w > maxDim || h > maxDim) {
+                const down = maxDim / Math.max(w, h);
+                w = Math.round((w * down) / 16) * 16;
+                h = Math.round((h * down) / 16) * 16;
+            }
+            w = Math.max(512, Math.min(1280, w));
+            h = Math.max(512, Math.min(1280, h));
+            return { width: w, height: h };
+        }
+        return { width: 1024, height: 1024 };
+    }
+
+    function stopUnslothProgressPolling() {
+        if (unslothProgressPollTimer) {
+            clearInterval(unslothProgressPollTimer);
+            unslothProgressPollTimer = null;
+        }
+        document.getElementById('ai-live-badge')?.classList.add('hidden');
+    }
+
+    function startUnslothProgressPolling() {
+        stopUnslothProgressPolling();
+        unslothLastPreviewSeq = -1;
+        const { unslothUrl, apiKey } = getUnslothConfig();
+
+        unslothProgressPollTimer = setInterval(async () => {
+            if (!unslothIsGenerating) {
+                stopUnslothProgressPolling();
+                return;
+            }
+            try {
+                const res = await fetch('/api/unsloth/progress', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        ...(apiKey ? { 'x-unsloth-token': apiKey } : {})
+                    },
+                    body: JSON.stringify({ unslothUrl })
+                });
+                const prog = await res.json();
+                if (!prog || !prog.success || !prog.active) return;
+
+                const pct = Math.max(2, Math.min(99, Math.round((prog.fraction || 0) * 100)));
+                const barEl = document.getElementById('ai-gen-progress-bar');
+                const pctEl = document.getElementById('ai-gen-progress-pct');
+                const lblEl = document.getElementById('ai-gen-progress-label');
+                if (barEl) barEl.style.width = `${pct}%`;
+                if (pctEl) pctEl.textContent = `${pct}%`;
+
+                const phaseLabel = prog.message
+                    || (prog.phase === 'enhance' ? 'Enhancing prompt...'
+                        : prog.phase === 'encode' ? 'Encoding reference & prompt...'
+                        : prog.phase === 'decode' ? 'Decoding final high-res image...'
+                        : prog.total_steps > 0 ? `Denoising step ${prog.step} / ${prog.total_steps}` : 'Generating image...');
+                const etaPart = (typeof prog.eta_seconds === 'number' && prog.eta_seconds > 0)
+                    ? ` · ETA ${Math.ceil(prog.eta_seconds)}s`
+                    : '';
+                if (lblEl) {
+                    lblEl.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${escapeHtml(phaseLabel + etaPart)}`;
+                }
+
+                if (prog.preview && prog.preview.startsWith('data:image/') && prog.preview_seq !== unslothLastPreviewSeq) {
+                    unslothLastPreviewSeq = prog.preview_seq;
+                    const resEmpty = document.getElementById('ai-result-empty');
+                    const resWrap = document.getElementById('ai-result-img-wrap');
+                    const resImg = document.getElementById('ai-result-img');
+                    const liveBadge = document.getElementById('ai-live-badge');
+                    resEmpty?.classList.add('hidden');
+                    resWrap?.classList.remove('hidden');
+                    liveBadge?.classList.remove('hidden');
+                    if (resImg) resImg.src = prog.preview;
+                }
+            } catch (e) {}
+        }, 750);
+    }
+
+    window.cancelUnslothGeneration = async function() {
+        const { unslothUrl, apiKey } = getUnslothConfig();
+        const cancelBtn = document.getElementById('btn-ai-cancel');
+        if (cancelBtn) {
+            cancelBtn.disabled = true;
+            cancelBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Stopping...';
+        }
+        try {
+            await fetch('/api/unsloth/cancel', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(apiKey ? { 'x-unsloth-token': apiKey } : {})
+                },
+                body: JSON.stringify({ unslothUrl })
+            });
+            logToConsole('[AI Image Studio] Requested Unsloth generation cancel...', 'info');
+        } catch (e) {
+        } finally {
+            if (cancelBtn) {
+                cancelBtn.disabled = false;
+                cancelBtn.innerHTML = '<i class="fa-solid fa-stop"></i> Stop';
+            }
+        }
+    };
+
+    function renderAiResultItem(item) {
+        aiCurrentResult = item;
+        const emptyEl = document.getElementById('ai-result-empty');
+        const imgWrap = document.getElementById('ai-result-img-wrap');
+        const imgEl = document.getElementById('ai-result-img');
+        const dimBadge = document.getElementById('ai-result-dim-badge');
+        const metaEl = document.getElementById('ai-result-meta');
+        const viewToggle = document.getElementById('ai-view-toggle');
+
+        emptyEl?.classList.add('hidden');
+        imgWrap?.classList.remove('hidden');
+        document.getElementById('ai-live-badge')?.classList.add('hidden');
+        if (imgEl) imgEl.src = item.dataUrl;
+        if (dimBadge) {
+            dimBadge.textContent = `${item.width}×${item.height}`;
+            dimBadge.classList.remove('hidden');
+        }
+
+        document.getElementById('btn-ai-use-as-ref')?.classList.remove('hidden');
+        document.getElementById('btn-ai-copy-result')?.classList.remove('hidden');
+        document.getElementById('btn-ai-download-result')?.classList.remove('hidden');
+        if (viewToggle) viewToggle.classList.remove('hidden');
+
+        if (metaEl) {
+            const shortModel = (item.model || 'Unsloth').split('/').pop();
+            const chips = [
+                `<span class="ai-meta-chip">Model: ${escapeHtml(shortModel)}</span>`,
+                `<span class="ai-meta-chip">Mode: ${escapeHtml(item.workflow || 'reference')}</span>`,
+                item.seed !== null && item.seed !== undefined ? `<span class="ai-meta-chip">Seed: ${item.seed}</span>` : '',
+                item.steps ? `<span class="ai-meta-chip">${item.steps} steps</span>` : '',
+                item.elapsedMs ? `<span class="ai-meta-chip">${(item.elapsedMs / 1000).toFixed(1)}s</span>` : ''
+            ].filter(Boolean);
+            metaEl.innerHTML = chips.join('');
+            metaEl.classList.remove('hidden');
+        }
+
+        syncAiCompareImages();
+        renderAiHistoryStrip();
+    }
+
+    function syncAiCompareImages() {
+        const beforeImg = document.getElementById('ai-compare-before');
+        const afterImg = document.getElementById('ai-compare-after');
+        const refSrc = aiCurrentResult?.refDataUrl || aiReferences[0]?.dataUrl || '';
+        const resSrc = aiCurrentResult?.dataUrl || '';
+        if (beforeImg && refSrc) beforeImg.src = refSrc;
+        if (afterImg && resSrc) afterImg.src = resSrc;
+    }
+
+    window.setAiStageViewMode = function(mode) {
+        if (mode === 'compare' && !(aiCurrentResult?.refDataUrl || aiReferences[0]?.dataUrl)) {
+            showAiStageNotice('Paste a reference image to use the Before / After comparison slider.', 'info');
+            return;
+        }
+        aiStageViewMode = mode;
+        document.querySelectorAll('.ai-view-btn').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.view === mode);
+        });
+        const workspace = document.getElementById('ai-canvas-workspace');
+        const compareBox = document.getElementById('ai-compare-container');
+        if (mode === 'compare') {
+            workspace?.classList.add('hidden');
+            compareBox?.classList.remove('hidden');
+            syncAiCompareImages();
+        } else {
+            compareBox?.classList.add('hidden');
+            workspace?.classList.remove('hidden');
+            workspace?.classList.toggle('view-result', mode === 'result');
+            workspace?.classList.toggle('view-split', mode !== 'result');
+        }
+    };
+
+    window.updateAiCompareSlider = function(val) {
+        const pct = Math.max(0, Math.min(100, parseFloat(val) || 50));
+        const clip = document.getElementById('ai-compare-before-clip');
+        const divider = document.getElementById('ai-compare-divider');
+        if (clip) clip.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+        if (divider) divider.style.left = `${pct}%`;
+    };
+
+    function renderAiHistoryStrip() {
+        const sec = document.getElementById('ai-history-section');
+        const strip = document.getElementById('ai-history-strip');
+        const countEl = document.getElementById('ai-history-count');
+        if (!sec || !strip) return;
+        if (aiHistory.length === 0) {
+            sec.classList.add('hidden');
+            strip.innerHTML = '';
+            return;
+        }
+        sec.classList.remove('hidden');
+        if (countEl) countEl.textContent = String(aiHistory.length);
+        strip.innerHTML = aiHistory.map((item, idx) => `
+            <div class="ai-history-item ${aiCurrentResult && aiCurrentResult.id === item.id ? 'active' : ''}" onclick="selectAiHistoryItem(${idx})" title="${escapeHtml((item.prompt || '').slice(0, 100))}">
+                <img src="${item.dataUrl}" alt="Generated image ${idx + 1}">
+            </div>
+        `).join('');
+    }
+
+    window.selectAiHistoryItem = function(idx) {
+        const item = aiHistory[idx];
+        if (!item) return;
+        renderAiResultItem(item);
+    };
+
+    window.clearAiHistory = function() {
+        aiHistory = [];
+        renderAiHistoryStrip();
+    };
+
+    window.useGeneratedAsAiReference = async function() {
+        if (!aiCurrentResult?.dataUrl) return;
+        await addAiReferenceFromBlob(aiCurrentResult.dataUrl, { replacePrimary: true, label: 'Previous Output' });
+        window.setAiStageViewMode('split');
+        showAiStageNotice('Moved generated result into <strong>Reference Image</strong> — describe your next refinement and click Generate!', 'info');
+    };
+
+    window.downloadGeneratedAiImage = function() {
+        if (!aiCurrentResult?.dataUrl) return;
+        const slug = sanitizeFilename((aiCurrentResult.prompt || 'unsloth_image').slice(0, 42)) || 'unsloth_image';
+        const seedTag = aiCurrentResult.seed != null ? `_s${aiCurrentResult.seed}` : '';
+        triggerFileDownload(aiCurrentResult.dataUrl, `${slug}${seedTag}.png`, { showReadyBar: false });
+    };
+
+    window.copyGeneratedAiImage = async function() {
+        if (!aiCurrentResult?.dataUrl) return;
+        try {
+            const resp = await fetch(aiCurrentResult.dataUrl);
+            const blob = await resp.blob();
+            await navigator.clipboard.write([new ClipboardItem({ [blob.type || 'image/png']: blob })]);
+            const btn = document.getElementById('btn-ai-copy-result');
+            if (btn) {
+                const prev = btn.innerHTML;
+                btn.innerHTML = '<i class="fa-solid fa-check" style="color:#10b981;"></i> Copied!';
+                setTimeout(() => { btn.innerHTML = prev; }, 1600);
+            }
+            logToConsole('[AI Image Studio] Copied generated PNG to clipboard.', 'success');
+        } catch (err) {
+            showAiStageNotice('Could not copy image directly — use <strong>Save PNG</strong> instead.', 'warn');
+        }
+    };
+
+    window.openAiLightbox = function() {
+        if (!aiCurrentResult?.dataUrl) return;
+        const overlay = document.getElementById('ai-lightbox-overlay');
+        const img = document.getElementById('ai-lightbox-img');
+        const cap = document.getElementById('ai-lightbox-caption');
+        if (img) img.src = aiCurrentResult.dataUrl;
+        if (cap) cap.textContent = `${aiCurrentResult.width}×${aiCurrentResult.height} · ${aiCurrentResult.workflow || 'reference'} · ${(aiCurrentResult.prompt || '').slice(0, 120)}`;
+        overlay?.classList.remove('hidden');
+    };
+
+    window.closeAiLightbox = function() {
+        document.getElementById('ai-lightbox-overlay')?.classList.add('hidden');
+    };
+
+    async function generateAiImageWithUnsloth() {
+        const promptEl = document.getElementById('ai-img-prompt');
+        const prompt = (promptEl?.value || '').trim();
+        if (!prompt) {
+            showAiStageNotice('Describe what you want to make in the prompt box first!', 'error');
+            promptEl?.focus();
+            logToConsole('[AI Image Studio] Please enter a prompt describing what you want.', 'error');
+            return;
+        }
+
+        const { unslothUrl, apiKey } = getUnslothConfig();
+        const workflow = document.getElementById('ai-img-workflow')?.value || 'auto';
+        const { width, height } = computeAiOutputDimensions();
+        const strength = parseFloat(document.getElementById('ai-img-strength')?.value || '0.65');
+        const negativePrompt = (document.getElementById('ai-img-negative')?.value || '').trim();
+        const stepsVal = (document.getElementById('ai-img-steps')?.value || '').trim();
+        const guidanceVal = (document.getElementById('ai-img-guidance')?.value || '').trim();
+        const seedVal = (document.getElementById('ai-img-seed')?.value || '-1').trim();
+        const batchSize = parseInt(document.getElementById('ai-img-batch')?.value || '1', 10) || 1;
+
+        const initImage = (workflow !== 'txt2img' && aiReferences.length > 0) ? aiReferences[0].dataUrl : null;
+        const referenceImages = (workflow !== 'txt2img' && aiReferences.length > 1)
+            ? aiReferences.slice(1).map(r => r.dataUrl)
+            : [];
+
+        const progWrap = document.getElementById('ai-gen-progress-wrap');
+        const progBar = document.getElementById('ai-gen-progress-bar');
+        const progPct = document.getElementById('ai-gen-progress-pct');
+        const progLbl = document.getElementById('ai-gen-progress-label');
+        const cancelBtn = document.getElementById('btn-ai-cancel');
+
+        showAiStageNotice('', 'info');
+        if (aiStageViewMode === 'compare') window.setAiStageViewMode('split');
+
+        unslothIsGenerating = true;
+        unslothLastPreviewSeq = -1;
+        progWrap?.classList.remove('hidden');
+        cancelBtn?.classList.remove('hidden');
+        if (progBar) progBar.style.width = '5%';
+        if (progPct) progPct.textContent = '5%';
+        if (progLbl) {
+            progLbl.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Sending ${initImage ? 'reference image + prompt' : 'prompt'} (${width}×${height}) to Unsloth Studio...`;
+        }
+
+        const applyProgressEvent = (prog) => {
+            if (!prog) return;
+            const pct = Math.max(2, Math.min(99, Math.round((prog.fraction || 0) * 100)));
+            if (progBar && prog.fraction > 0) progBar.style.width = `${pct}%`;
+            if (progPct && prog.fraction > 0) progPct.textContent = `${pct}%`;
+
+            const phaseLabel = prog.message
+                || (prog.phase === 'enhance' ? 'Enhancing prompt...'
+                    : prog.phase === 'encode' ? 'Encoding reference & prompt...'
+                    : prog.phase === 'decode' ? 'Decoding final high-res image...'
+                    : prog.total_steps > 0 ? `Denoising step ${prog.step} / ${prog.total_steps}` : 'Generating image...');
+            const etaPart = (typeof prog.eta_seconds === 'number' && prog.eta_seconds > 0)
+                ? ` · ETA ${Math.ceil(prog.eta_seconds)}s`
+                : '';
+            if (progLbl) {
+                progLbl.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> ${escapeHtml(phaseLabel + etaPart)}`;
+            }
+
+            if (prog.preview && prog.preview.startsWith('data:image/') && prog.preview_seq !== unslothLastPreviewSeq) {
+                unslothLastPreviewSeq = prog.preview_seq;
+                const resEmpty = document.getElementById('ai-result-empty');
+                const resWrap = document.getElementById('ai-result-img-wrap');
+                const resImg = document.getElementById('ai-result-img');
+                const liveBadge = document.getElementById('ai-live-badge');
+                resEmpty?.classList.add('hidden');
+                resWrap?.classList.remove('hidden');
+                liveBadge?.classList.remove('hidden');
+                if (resImg) resImg.src = prog.preview;
+            }
+        };
+
+        try {
+            const res = await fetch('/api/unsloth/generate', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(apiKey ? { 'x-unsloth-token': apiKey } : {})
+                },
+                body: JSON.stringify({
+                    unslothUrl,
+                    prompt,
+                    negativePrompt,
+                    workflow,
+                    initImage,
+                    referenceImages,
+                    strength,
+                    width,
+                    height,
+                    steps: stepsVal === '' ? null : parseInt(stepsVal, 10),
+                    guidance: guidanceVal === '' ? null : parseFloat(guidanceVal),
+                    seed: seedVal === '' ? -1 : parseInt(seedVal, 10),
+                    batchSize
+                })
+            });
+
+            const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+            let data = null;
+
+            if (contentType.includes('application/x-ndjson') && res.body) {
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder();
+                let buf = '';
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    buf += decoder.decode(value, { stream: true });
+                    const lines = buf.split('\n');
+                    buf = lines.pop();
+                    for (const line of lines) {
+                        const trimmed = line.trim();
+                        if (!trimmed) continue;
+                        let ev = null;
+                        try { ev = JSON.parse(trimmed); } catch { continue; }
+                        if (ev.type === 'progress') {
+                            applyProgressEvent(ev);
+                        } else if (ev.type === 'result') {
+                            data = ev;
+                        } else if (ev.type === 'error') {
+                            if (ev.statusCode === 401 || ev.statusCode === 403) {
+                                window.toggleUnslothSettings(true);
+                            }
+                            throw new Error(ev.error || 'Unsloth generation failed');
+                        }
+                    }
+                }
+                if (buf.trim()) {
+                    try {
+                        const tail = JSON.parse(buf.trim());
+                        if (tail.type === 'result') data = tail;
+                        else if (tail.type === 'error') throw new Error(tail.error || 'Unsloth generation failed');
+                    } catch (parseErr) {
+                        if (parseErr instanceof Error && !parseErr.message.includes('JSON')) throw parseErr;
+                    }
+                }
+            } else {
+                data = await res.json();
+            }
+
+            if (data?.cancelled) {
+                showAiStageNotice('Generation stopped.', 'info');
+                logToConsole('[AI Image Studio] Generation cancelled.', 'info');
+                return;
+            }
+
+            if (!res.ok || !data || !data.success || !Array.isArray(data.images) || !data.images.length) {
+                if (res.status === 401 || res.status === 403) {
+                    window.toggleUnslothSettings(true);
+                }
+                throw new Error(data?.error || `Unsloth generation failed (HTTP ${res.status})`);
+            }
+
+            if (progBar) progBar.style.width = '100%';
+            if (progPct) progPct.textContent = '100%';
+            if (progLbl) progLbl.innerHTML = `<i class="fa-solid fa-check" style="color:#10b981;"></i> Generated ${data.images.length} image(s) in ${(data.elapsedMs / 1000).toFixed(1)}s!`;
+
+            const primaryRefSnapshot = initImage || '';
+            const createdEntries = data.images.filter(i => i.dataUrl).map((img, i) => ({
+                id: img.id || `gen_${Date.now()}_${i}`,
+                dataUrl: img.dataUrl,
+                width: img.width || width,
+                height: img.height || height,
+                seed: img.seed,
+                steps: img.steps,
+                guidance: img.guidance,
+                model: img.model || data.model || '',
+                workflow: img.workflow || data.effectiveWorkflow || workflow,
+                prompt: img.prompt || prompt,
+                elapsedMs: data.elapsedMs,
+                refDataUrl: primaryRefSnapshot
+            }));
+
+            if (!createdEntries.length) {
+                throw new Error('Unsloth finished generating, but image bytes could not be retrieved.');
+            }
+
+            for (let i = createdEntries.length - 1; i >= 0; i--) {
+                aiHistory.unshift(createdEntries[i]);
+            }
+            if (aiHistory.length > 24) aiHistory = aiHistory.slice(0, 24);
+
+            renderAiResultItem(createdEntries[0]);
+
+            if (data.workflowNotice) {
+                showAiStageNotice(`<i class="fa-solid fa-circle-info"></i> ${escapeHtml(data.workflowNotice)}`, 'info');
+            }
+            logToConsole(`[AI Image Studio] Generated ${createdEntries.length} image(s) via Unsloth (${data.effectiveWorkflow}, ${(data.elapsedMs / 1000).toFixed(1)}s).`, 'success');
+        } catch (err) {
+            showAiStageNotice(`<strong>Generation error:</strong> ${escapeHtml(err.message)}`, 'error');
+            logToConsole(`[AI Image Studio Error] ${err.message}`, 'error');
+        } finally {
+            unslothIsGenerating = false;
+            stopUnslothProgressPolling();
+            cancelBtn?.classList.add('hidden');
+            setTimeout(() => {
+                if (!unslothIsGenerating) progWrap?.classList.add('hidden');
+            }, 1400);
+        }
+    }
+
+    // Global Ctrl+V Image Paste Listener when AI Image Studio tab is active
+    document.addEventListener('paste', async (ev) => {
+        if (activeTabId !== 'tab-ai-image') return;
+        const items = ev.clipboardData?.items;
+        if (!items || !items.length) return;
+        const imageFiles = [];
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (item.kind === 'file' && item.type && item.type.startsWith('image/')) {
+                const file = item.getAsFile();
+                if (file) imageFiles.push(file);
+            }
+        }
+        if (imageFiles.length === 0) return; // Let normal text paste work in prompt/inputs!
+        ev.preventDefault();
+        try {
+            for (const f of imageFiles) {
+                await addAiReferenceFromBlob(f, { label: 'Pasted' });
+            }
+            showAiStageNotice('', 'info');
+        } catch (err) {
+            showAiStageNotice(`Could not paste image: ${escapeHtml(err.message)}`, 'error');
+        }
+    });
+
+    // Drag & drop + File Upload + Ctrl+Enter Prompt Submit wiring
+    const aiDropzoneEl = document.getElementById('ai-ref-dropzone');
+    if (aiDropzoneEl) {
+        ['dragenter', 'dragover'].forEach(evt => {
+            aiDropzoneEl.addEventListener(evt, (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                aiDropzoneEl.classList.add('drag-over');
+            });
+        });
+        ['dragleave', 'drop'].forEach(evt => {
+            aiDropzoneEl.addEventListener(evt, (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                aiDropzoneEl.classList.remove('drag-over');
+            });
+        });
+        aiDropzoneEl.addEventListener('drop', async (e) => {
+            const files = Array.from(e.dataTransfer?.files || []).filter(f => f.type.startsWith('image/'));
+            for (const f of files) {
+                await addAiReferenceFromBlob(f, { label: f.name });
+            }
+            if (files.length) showAiStageNotice('', 'info');
+        });
+    }
+
+    document.getElementById('ai-ref-file-input')?.addEventListener('change', async (e) => {
+        const files = Array.from(e.target.files || []).filter(f => f.type.startsWith('image/'));
+        for (const f of files) {
+            await addAiReferenceFromBlob(f, { label: f.name });
+        }
+        e.target.value = '';
+        if (files.length) showAiStageNotice('', 'info');
+    });
+
+    document.getElementById('ai-img-prompt')?.addEventListener('input', () => {
+        updateGeneratedCommand();
+    });
+
+    document.getElementById('ai-img-prompt')?.addEventListener('keydown', (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+            ev.preventDefault();
+            if (!isTaskRunning) actionBtn?.click();
+        }
+    });
+
+    document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') {
+            const lb = document.getElementById('ai-lightbox-overlay');
+            if (lb && !lb.classList.contains('hidden')) {
+                window.closeAiLightbox();
+            }
+        }
+    });
+
+    restoreUnslothSavedConfig();
+    window.updateAiStrengthLabel();
+
+    checkBackendHealth().then(() => {
+        window.checkUnslothStatus(false);
+    });
     updateGpuStatusUI();
     updateBatchQueueBadges();
     activateTab('tab-section-clipper');

@@ -3330,6 +3330,10 @@ const server = http.createServer((req, res) => {
             rule = { key: 'api_emote', max: isTrusted ? 30 : 8, windowMs: 60000 };
         } else if (pathname === '/api/clip-preview' || pathname === '/api/channel-videos' || pathname === '/api/twitch-chat-heatmap') {
             rule = { key: 'api_browse', max: isTrusted ? 240 : 60, windowMs: 60000 };
+        } else if (pathname === '/api/unsloth/progress' || pathname === '/api/unsloth/status') {
+            rule = { key: 'api_unsloth_poll', max: isTrusted ? 360 : 90, windowMs: 60000 };
+        } else if (pathname === '/api/unsloth/generate') {
+            rule = { key: 'api_unsloth_gen', max: isTrusted ? 40 : 6, windowMs: 60000 };
         } else if (pathname === '/api/upload-cookies') {
             rule = { key: 'api_cookies', max: 10, windowMs: 60000 };
         }
@@ -3371,6 +3375,8 @@ const server = http.createServer((req, res) => {
                 status: 'ok',
                 server: 'ULTDownloader Backend',
                 uptime: process.uptime(),
+                isCloud: IS_CLOUD,
+                unslothConfigured: Boolean(String(process.env.UNSLOTH_URL || '').trim()),
                 groqConfigured: Boolean(process.env.GROQ_API_KEY),
                 warp: {
                     enabled: warpState.enabled,
@@ -3393,6 +3399,8 @@ const server = http.createServer((req, res) => {
                 status: 'ok',
                 server: 'ULTDownloader Backend',
                 uptime: process.uptime(),
+                isCloud: IS_CLOUD,
+                unslothConfigured: Boolean(String(process.env.UNSLOTH_URL || '').trim()),
                 groqConfigured: Boolean(process.env.GROQ_API_KEY),
                 warp: { enabled: warpState.enabled, active: warpState.active, mode: warpState.mode },
                 gpuEncoder: { available: false, codec: 'libx264', label: 'CPU (libx264)', shortLabel: 'CPU x264' }
@@ -5965,6 +5973,666 @@ const server = http.createServer((req, res) => {
             res.end(JSON.stringify({ success: true, filePath: selectedPath }));
         });
         return;
+    }
+
+    // --- Unsloth Studio Local & Cloud Tunnel AI Image Reference & Edit Proxy ---
+    if (pathname.startsWith('/api/unsloth/') && req.method === 'POST') {
+        const resolveUnslothBaseUrl = (rawUrl) => {
+            const envDefault = String(process.env.UNSLOTH_URL || '').trim().replace(/\/+$/, '');
+            let trimmedRaw = String(rawUrl || '').trim().replace(/\/+$/, '');
+
+            // On Render/cloud deployments, treat empty or default localhost input as "use UNSLOTH_URL env var" if configured
+            const isDefaultLocal = !trimmedRaw || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(trimmedRaw);
+            if (IS_CLOUD && isDefaultLocal && envDefault) {
+                trimmedRaw = envDefault;
+            }
+
+            const candidate = trimmedRaw || envDefault || 'http://127.0.0.1:8888';
+            if (!candidate || candidate.length > 512 || /[\s\r\n\0]/.test(candidate)) {
+                throw Object.assign(new Error('Invalid Unsloth Studio URL.'), { statusCode: 400 });
+            }
+            let parsed;
+            try {
+                parsed = new URL(candidate);
+            } catch {
+                throw Object.assign(new Error('Invalid Unsloth Studio URL format. Example: https://your-tunnel.trycloudflare.com'), { statusCode: 400 });
+            }
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                throw Object.assign(new Error('Unsloth URL must start with http:// or https://'), { statusCode: 400 });
+            }
+            if (parsed.username || parsed.password) {
+                throw Object.assign(new Error('Do not embed credentials in the Unsloth URL.'), { statusCode: 400 });
+            }
+            const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+            const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+            const matchesEnv = Boolean(envDefault) && candidate === envDefault;
+            const isTrustedLocal = !IS_CLOUD && isLocalClient(req);
+
+            if (isLoopback) {
+                if (!isTrustedLocal && !matchesEnv) {
+                    throw Object.assign(
+                        new Error('Deployed cloud mode cannot reach your PC\'s localhost directly. Turn on Remote Access in Unsloth Studio (Settings → Remote & LAN → Start) and paste the https://...trycloudflare.com URL — or turn on Direct Browser Mode if you added this site to Unsloth CORS.'),
+                        { statusCode: 403, needsTunnel: true }
+                    );
+                }
+            } else if (isPrivateOrLocalHostname(host)) {
+                if (!matchesEnv && !(isTrustedLocal && hasValidApiSecret(req))) {
+                    throw Object.assign(
+                        new Error('Private network Unsloth URLs must be configured via UNSLOTH_URL on the server.'),
+                        { statusCode: 403 }
+                    );
+                }
+            } else if (parsed.protocol !== 'https:' && !matchesEnv) {
+                throw Object.assign(
+                    new Error('Remote Unsloth Studio URLs must use HTTPS (e.g. Cloudflare Tunnel https://...trycloudflare.com).'),
+                    { statusCode: 400 }
+                );
+            }
+            return `${parsed.protocol}//${parsed.host}`;
+        };
+
+        const resolveUnslothToken = (bodyToken) => {
+            const headerTok = String(req.headers['x-unsloth-token'] || '').trim();
+            const bodyTok = String(bodyToken || '').trim();
+            const envTok = String(process.env.UNSLOTH_API_KEY || '').trim();
+            const chosen = headerTok || bodyTok || envTok;
+            return chosen.replace(/^bearer\s+/i, '').trim();
+        };
+
+        const extractFastApiError = (payload, fallback) => {
+            if (!payload) return fallback;
+            if (typeof payload === 'string') return payload.slice(0, 400);
+            if (typeof payload.detail === 'string') return payload.detail;
+            if (Array.isArray(payload.detail) && payload.detail.length) {
+                return payload.detail.map(d => {
+                    const loc = Array.isArray(d.loc) ? d.loc.filter(Boolean).join('.') : '';
+                    return loc ? `${loc}: ${d.msg || JSON.stringify(d)}` : (d.msg || JSON.stringify(d));
+                }).join('; ');
+            }
+            if (typeof payload.error === 'string') return payload.error;
+            if (typeof payload.message === 'string') return payload.message;
+            return fallback;
+        };
+
+        const unslothJson = async (baseUrl, apiPath, { method = 'GET', token = '', body = null, timeoutMs = 15000 } = {}) => {
+            const headers = { 'Accept': 'application/json' };
+            if (token) headers['Authorization'] = `Bearer ${token}`;
+            if (body !== null) headers['Content-Type'] = 'application/json';
+            const resp = await fetch(`${baseUrl}${apiPath}`, {
+                method,
+                headers,
+                body: body !== null ? JSON.stringify(body) : undefined,
+                signal: AbortSignal.timeout(timeoutMs)
+            });
+            const rawText = await resp.text();
+            let parsed = null;
+            try { parsed = rawText ? JSON.parse(rawText) : null; } catch {}
+            return { ok: resp.ok, status: resp.status, data: parsed, rawText };
+        };
+
+        const fetchUnslothGalleryImagesAsDataUrls = async (baseUrl, token, rawImages, fallbackMeta = {}) => {
+            const outImages = [];
+            for (const item of rawImages) {
+                const imgPath = item.url || (item.id ? `/api/inference/images/gallery/${encodeURIComponent(item.id)}/file` : '');
+                let dataUrl = '';
+                if (imgPath) {
+                    const fetchUrl = /^https?:\/\//i.test(imgPath) ? imgPath : `${baseUrl}${imgPath.startsWith('/') ? imgPath : '/' + imgPath}`;
+                    const imgHeaders = token ? { 'Authorization': `Bearer ${token}` } : {};
+                    const fileResp = await fetch(fetchUrl, { headers: imgHeaders, signal: AbortSignal.timeout(45000) });
+                    if (fileResp.ok) {
+                        const buf = Buffer.from(await fileResp.arrayBuffer());
+                        const mime = String(fileResp.headers.get('content-type') || 'image/png').split(';')[0].trim();
+                        dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+                    }
+                }
+                outImages.push({
+                    id: item.id || '',
+                    dataUrl,
+                    width: item.width || fallbackMeta.width || 1024,
+                    height: item.height || fallbackMeta.height || 1024,
+                    seed: item.seed ?? null,
+                    steps: item.steps ?? null,
+                    guidance: item.guidance ?? null,
+                    model: item.model || fallbackMeta.model || '',
+                    workflow: item.workflow || fallbackMeta.workflow || 'reference',
+                    prompt: item.prompt || fallbackMeta.prompt || '',
+                    createdAt: item.created_at || Math.floor(Date.now() / 1000)
+                });
+            }
+            return outImages;
+        };
+
+        const sendJson = (statusCode, payload) => {
+            res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(payload));
+        };
+
+        // 1. POST /api/unsloth/status
+        if (pathname === '/api/unsloth/status') {
+            readJsonBody(req, 64 * 1024).then(async (body) => {
+                const serverHasEnvKey = Boolean(String(process.env.UNSLOTH_API_KEY || '').trim());
+                const serverHasEnvUrl = Boolean(String(process.env.UNSLOTH_URL || '').trim());
+
+                let baseUrl;
+                try {
+                    baseUrl = resolveUnslothBaseUrl(body.unslothUrl);
+                } catch (urlErr) {
+                    if (urlErr.needsTunnel) {
+                        return sendJson(200, {
+                            success: true,
+                            reachable: false,
+                            isCloud: IS_CLOUD,
+                            needsTunnel: true,
+                            serverHasEnvUrl,
+                            serverHasEnvKey,
+                            authenticated: false,
+                            loaded: false,
+                            error: urlErr.message
+                        });
+                    }
+                    throw urlErr;
+                }
+
+                const token = resolveUnslothToken(body.apiKey);
+
+                let health;
+                try {
+                    health = await unslothJson(baseUrl, '/api/health', { timeoutMs: 5000 });
+                } catch (connErr) {
+                    return sendJson(200, {
+                        success: true,
+                        reachable: false,
+                        isCloud: IS_CLOUD,
+                        needsTunnel: IS_CLOUD && !serverHasEnvUrl,
+                        baseUrl,
+                        authenticated: false,
+                        serverHasEnvUrl,
+                        serverHasEnvKey,
+                        loaded: false,
+                        error: `Cannot reach Unsloth Studio at ${baseUrl}. Make sure Unsloth Studio (and your Remote Access tunnel if on Render) is running.`
+                    });
+                }
+
+                if (!health.ok) {
+                    return sendJson(200, {
+                        success: true,
+                        reachable: false,
+                        isCloud: IS_CLOUD,
+                        baseUrl,
+                        authenticated: false,
+                        serverHasEnvUrl,
+                        serverHasEnvKey,
+                        loaded: false,
+                        error: `Unsloth health check returned HTTP ${health.status}.`
+                    });
+                }
+
+                let authInfo = null;
+                try {
+                    const ar = await unslothJson(baseUrl, '/api/auth/status', { timeoutMs: 4000 });
+                    if (ar.ok) authInfo = ar.data;
+                } catch {}
+
+                const imgRes = await unslothJson(baseUrl, '/api/inference/images/status', { token, timeoutMs: 7000 });
+                if (imgRes.status === 401 || imgRes.status === 403) {
+                    return sendJson(200, {
+                        success: true,
+                        reachable: true,
+                        isCloud: IS_CLOUD,
+                        service: health.data?.service || 'Unsloth Studio',
+                        baseUrl,
+                        authenticated: false,
+                        authRequired: true,
+                        defaultUsername: authInfo?.default_username || 'unsloth',
+                        serverHasEnvUrl,
+                        serverHasEnvKey,
+                        loaded: false,
+                        error: token
+                            ? 'Unsloth Studio rejected the token/API key (401). Paste a fresh API key from Unsloth Studio → Settings → API & Deploy, or sign in below.'
+                            : 'Unsloth Studio is running! Connect by pasting an API key (Settings → API & Deploy) or signing in with your Unsloth Studio login.'
+                    });
+                }
+
+                if (!imgRes.ok) {
+                    return sendJson(200, {
+                        success: true,
+                        reachable: true,
+                        isCloud: IS_CLOUD,
+                        service: health.data?.service || 'Unsloth Studio',
+                        baseUrl,
+                        authenticated: false,
+                        serverHasEnvUrl,
+                        serverHasEnvKey,
+                        loaded: false,
+                        error: extractFastApiError(imgRes.data, `Unsloth images status returned HTTP ${imgRes.status}`)
+                    });
+                }
+
+                const st = imgRes.data || {};
+                return sendJson(200, {
+                    success: true,
+                    reachable: true,
+                    isCloud: IS_CLOUD,
+                    service: health.data?.service || 'Unsloth Studio',
+                    baseUrl,
+                    authenticated: true,
+                    authRequired: false,
+                    defaultUsername: authInfo?.default_username || 'unsloth',
+                    serverHasEnvUrl,
+                    serverHasEnvKey,
+                    loaded: Boolean(st.loaded),
+                    model: st.display_repo_id || st.repo_id || '',
+                    repoId: st.repo_id || '',
+                    family: st.family || '',
+                    ggufVariant: st.gguf_variant || '',
+                    ggufFilename: st.gguf_filename || '',
+                    engine: st.engine || '',
+                    device: st.device || '',
+                    workflows: Array.isArray(st.workflows) ? st.workflows : [],
+                    generationDefaults: st.generation_defaults || null,
+                    supportsNegativePrompt: st.supports_negative_prompt !== false,
+                    supportsGuidance: st.supports_guidance !== false,
+                    supportsLivePreview: Boolean(st.supports_live_preview),
+                    supportsPromptUpsampler: Boolean(st.supports_prompt_upsampler),
+                    promptHint: st.prompt_hint || '',
+                    error: ''
+                });
+            }).catch((err) => {
+                sendJson(err.statusCode || 400, { success: false, error: err.message || 'Failed checking Unsloth Studio status' });
+            });
+            return;
+        }
+
+        // 2. POST /api/unsloth/login
+        if (pathname === '/api/unsloth/login') {
+            readJsonBody(req, 64 * 1024).then(async (body) => {
+                const baseUrl = resolveUnslothBaseUrl(body.unslothUrl);
+                const username = String(body.username || 'unsloth').trim();
+                const password = String(body.password || '');
+                if (!username || !password) {
+                    return sendJson(400, { success: false, error: 'Username and password are required.' });
+                }
+                const loginRes = await unslothJson(baseUrl, '/api/auth/login', {
+                    method: 'POST',
+                    body: { username, password },
+                    timeoutMs: 10000
+                });
+                if (!loginRes.ok || !loginRes.data?.access_token) {
+                    return sendJson(loginRes.status || 401, {
+                        success: false,
+                        error: extractFastApiError(loginRes.data, `Unsloth login failed (HTTP ${loginRes.status}).`)
+                    });
+                }
+                return sendJson(200, {
+                    success: true,
+                    accessToken: loginRes.data.access_token,
+                    tokenType: loginRes.data.token_type || 'bearer'
+                });
+            }).catch((err) => {
+                sendJson(err.statusCode || 500, { success: false, error: err.message || 'Unsloth login failed' });
+            });
+            return;
+        }
+
+        // 3. POST /api/unsloth/progress
+        if (pathname === '/api/unsloth/progress') {
+            readJsonBody(req, 64 * 1024).then(async (body) => {
+                const baseUrl = resolveUnslothBaseUrl(body.unslothUrl);
+                const token = resolveUnslothToken(body.apiKey);
+                const prog = await unslothJson(baseUrl, '/api/inference/images/generate-progress', { token, timeoutMs: 4000 });
+                if (!prog.ok) {
+                    return sendJson(200, { success: false, active: false, status: prog.status });
+                }
+                return sendJson(200, { success: true, ...(prog.data || {}) });
+            }).catch((err) => {
+                sendJson(200, { success: false, active: false, error: err.message });
+            });
+            return;
+        }
+
+        // 4. POST /api/unsloth/cancel
+        if (pathname === '/api/unsloth/cancel') {
+            readJsonBody(req, 64 * 1024).then(async (body) => {
+                const baseUrl = resolveUnslothBaseUrl(body.unslothUrl);
+                const token = resolveUnslothToken(body.apiKey);
+                const cancelRes = await unslothJson(baseUrl, '/api/inference/images/generate/cancel', {
+                    method: 'POST',
+                    token,
+                    timeoutMs: 8000
+                });
+                return sendJson(200, {
+                    success: cancelRes.ok,
+                    ...(cancelRes.data || {})
+                });
+            }).catch((err) => {
+                sendJson(err.statusCode || 500, { success: false, error: err.message || 'Failed to cancel generation' });
+            });
+            return;
+        }
+
+        // 5. POST /api/unsloth/generate (NDJSON streaming with live preview + Cloudflare 524/Render timeout recovery)
+        if (pathname === '/api/unsloth/generate') {
+            const maxBodyBytes = IS_CLOUD ? 18 * 1024 * 1024 : 45 * 1024 * 1024;
+            readJsonBody(req, maxBodyBytes).then(async (body) => {
+                const baseUrl = resolveUnslothBaseUrl(body.unslothUrl);
+                const token = resolveUnslothToken(body.apiKey);
+                const prompt = String(body.prompt || '').trim();
+                if (!prompt) {
+                    return sendJson(400, { success: false, error: 'Please describe what you want to generate.' });
+                }
+
+                // Inspect loaded model capabilities first so we pick the right workflow and fail fast before streaming
+                let statusData = null;
+                try {
+                    const stRes = await unslothJson(baseUrl, '/api/inference/images/status', { token, timeoutMs: 8000 });
+                    if (stRes.status === 401 || stRes.status === 403) {
+                        return sendJson(401, {
+                            success: false,
+                            error: 'Unsloth Studio requires authentication. Paste your API key or sign in under Unsloth Connection.'
+                        });
+                    }
+                    if (stRes.ok) statusData = stRes.data;
+                } catch (e) {
+                    return sendJson(502, {
+                        success: false,
+                        error: `Cannot reach Unsloth Studio at ${baseUrl}. Ensure Unsloth Studio (and its Remote Access tunnel if on Render) is running.`
+                    });
+                }
+
+                if (statusData && !statusData.loaded) {
+                    return sendJson(400, {
+                        success: false,
+                        error: `No image model is loaded in Unsloth Studio yet. Open Unsloth Studio → Images tab and load an image model (best for 8GB GPU: FLUX.2-klein-4B GGUF or Z-Image-Turbo GGUF), then click Generate again.`
+                    });
+                }
+
+                const supportedWorkflows = Array.isArray(statusData?.workflows) ? statusData.workflows : [];
+                const validDataUrl = (s) => typeof s === 'string' && /^data:image\/(png|jpeg|jpg|webp|bmp|gif);base64,[A-Za-z0-9+/=]+$/i.test(s.trim());
+                const primaryRef = validDataUrl(body.initImage) ? body.initImage.trim() : '';
+                const extraRefs = Array.isArray(body.referenceImages)
+                    ? body.referenceImages.filter(validDataUrl).map(s => s.trim()).slice(0, 9)
+                    : [];
+
+                const requestedWorkflow = String(body.workflow || 'auto').toLowerCase();
+                let effectiveWorkflow = 'txt2img';
+                let workflowNotice = '';
+
+                if (primaryRef && requestedWorkflow !== 'txt2img') {
+                    if (requestedWorkflow === 'auto') {
+                        if (supportedWorkflows.includes('reference')) {
+                            effectiveWorkflow = 'reference';
+                        } else if (supportedWorkflows.includes('edit')) {
+                            effectiveWorkflow = 'edit';
+                        } else {
+                            effectiveWorkflow = 'img2img';
+                        }
+                    } else if (requestedWorkflow === 'reference') {
+                        if (!supportedWorkflows.length || supportedWorkflows.includes('reference')) {
+                            effectiveWorkflow = 'reference';
+                        } else if (supportedWorkflows.includes('edit')) {
+                            effectiveWorkflow = 'edit';
+                            workflowNotice = 'Loaded model does not expose a separate Reference mode — automatically switched to Edit workflow.';
+                        } else {
+                            effectiveWorkflow = 'img2img';
+                            workflowNotice = 'Loaded model does not expose native Reference mode — automatically switched to Img2Img with Strength control.';
+                        }
+                    } else if (requestedWorkflow === 'edit') {
+                        if (!supportedWorkflows.length || supportedWorkflows.includes('edit')) {
+                            effectiveWorkflow = 'edit';
+                        } else if (supportedWorkflows.includes('reference')) {
+                            effectiveWorkflow = 'reference';
+                            workflowNotice = 'Loaded model does not expose native Edit mode — automatically switched to Reference workflow.';
+                        } else {
+                            effectiveWorkflow = 'img2img';
+                            workflowNotice = 'Loaded model does not expose native Edit mode — automatically switched to Img2Img with Strength control.';
+                        }
+                    } else {
+                        effectiveWorkflow = 'img2img';
+                    }
+                }
+
+                const clampDim = (val, fallback) => {
+                    const n = parseInt(val, 10);
+                    if (!Number.isFinite(n) || n < 256) return fallback;
+                    const clamped = Math.min(2048, Math.max(256, n));
+                    return Math.round(clamped / 16) * 16;
+                };
+
+                const width = clampDim(body.width, 1024);
+                const height = clampDim(body.height, 1024);
+                const batchSize = Math.min(4, Math.max(1, parseInt(body.batchSize, 10) || 1));
+
+                const genPayload = {
+                    prompt,
+                    width,
+                    height,
+                    batch_size: batchSize,
+                    live_preview: statusData?.supports_live_preview !== false
+                };
+
+                const neg = String(body.negativePrompt || '').trim();
+                if (neg && statusData?.supports_negative_prompt !== false) {
+                    genPayload.negative_prompt = neg;
+                }
+
+                if (body.steps !== null && body.steps !== undefined && String(body.steps).trim() !== '') {
+                    const stNum = parseInt(body.steps, 10);
+                    if (Number.isFinite(stNum) && stNum >= 1 && stNum <= 100) {
+                        genPayload.steps = stNum;
+                    }
+                }
+
+                if (body.guidance !== null && body.guidance !== undefined && String(body.guidance).trim() !== '' && statusData?.supports_guidance !== false) {
+                    const gNum = parseFloat(body.guidance);
+                    if (Number.isFinite(gNum) && gNum >= 0 && gNum <= 20) {
+                        genPayload.guidance = gNum;
+                    }
+                }
+
+                if (body.seed !== null && body.seed !== undefined && String(body.seed).trim() !== '') {
+                    const seedNum = parseInt(body.seed, 10);
+                    if (Number.isFinite(seedNum) && seedNum >= 0) {
+                        genPayload.seed = seedNum;
+                    } else {
+                        genPayload.seed = -1;
+                    }
+                }
+
+                if (primaryRef && effectiveWorkflow !== 'txt2img') {
+                    genPayload.init_image = primaryRef;
+                    if (effectiveWorkflow === 'reference' || effectiveWorkflow === 'edit') {
+                        genPayload.workflow = effectiveWorkflow;
+                        if (extraRefs.length > 0) {
+                            genPayload.reference_images = extraRefs;
+                        }
+                        if (body.referenceResolution) {
+                            const rr = parseInt(body.referenceResolution, 10);
+                            if ([512, 1024, 2048].includes(rr)) {
+                                genPayload.reference_resolution = rr;
+                            }
+                        }
+                    } else if (effectiveWorkflow === 'img2img') {
+                        const rawStr = parseFloat(body.strength);
+                        const strength = Number.isFinite(rawStr) ? Math.min(1.0, Math.max(0.05, rawStr)) : 0.65;
+                        genPayload.strength = strength;
+                        if (extraRefs.length > 0 && !workflowNotice) {
+                            workflowNotice = 'Img2Img uses your primary reference image. Load a Reference-capable model (e.g. FLUX.2-klein-4B or Qwen-Image-2.1) to combine multiple reference images.';
+                        }
+                    }
+                }
+
+                // Switch to NDJSON streaming so Render & Cloudflare proxies never kill long generations
+                res.writeHead(200, {
+                    'Content-Type': 'application/x-ndjson; charset=utf-8',
+                    'Cache-Control': 'no-cache, no-transform',
+                    'Connection': 'keep-alive',
+                    'X-Accel-Buffering': 'no'
+                });
+                const writeEvent = (obj) => {
+                    if (!res.writableEnded) {
+                        try { res.write(JSON.stringify(obj) + '\n'); } catch (e) {}
+                    }
+                };
+
+                const startedAt = Date.now();
+                const startedEpochSec = startedAt / 1000;
+                const modelName = statusData?.display_repo_id || statusData?.repo_id || '';
+                console.log(`[Unsloth Image] Starting ${effectiveWorkflow} (${width}x${height}, refs=${primaryRef ? 1 + extraRefs.length : 0}, batch=${batchSize}) on ${modelName || 'loaded model'}`);
+
+                writeEvent({ type: 'progress', active: true, fraction: 0.04, phase: 'encode', message: `Starting ${effectiveWorkflow} (${width}×${height}) on Unsloth...` });
+
+                let finished = false;
+                let lastFinishedIds = [];
+                let lastPreviewSeq = -1;
+                const pollInterval = setInterval(async () => {
+                    if (finished || res.writableEnded) return;
+                    try {
+                        const p = await unslothJson(baseUrl, '/api/inference/images/generate-progress', { token, timeoutMs: 4000 });
+                        if (p.ok && p.data) {
+                            if (Array.isArray(p.data.finished) && p.data.finished.length) {
+                                lastFinishedIds = p.data.finished;
+                            }
+                            const ev = {
+                                type: 'progress',
+                                active: Boolean(p.data.active),
+                                step: p.data.step || 0,
+                                total_steps: p.data.total_steps || 0,
+                                fraction: p.data.fraction || 0,
+                                eta_seconds: p.data.eta_seconds ?? null,
+                                phase: p.data.phase || null,
+                                message: p.data.message || null,
+                                preview_seq: p.data.preview_seq || 0
+                            };
+                            if (p.data.preview && p.data.preview_seq !== lastPreviewSeq) {
+                                lastPreviewSeq = p.data.preview_seq;
+                                ev.preview = p.data.preview;
+                            }
+                            writeEvent(ev);
+                            return;
+                        }
+                    } catch (e) {}
+                    writeEvent({ type: 'keepalive', elapsedMs: Date.now() - startedAt });
+                }, 1200);
+
+                try {
+                    let rawImages = [];
+                    let genRes = null;
+                    let tunnelTimedOut = false;
+
+                    try {
+                        genRes = await unslothJson(baseUrl, '/api/inference/images/generate', {
+                            method: 'POST',
+                            token,
+                            body: genPayload,
+                            timeoutMs: 15 * 60 * 1000
+                        });
+                        if (genRes.status === 524 || genRes.status === 502 || genRes.status === 504) {
+                            tunnelTimedOut = true;
+                        }
+                    } catch (fetchErr) {
+                        tunnelTimedOut = true;
+                    }
+
+                    // If Cloudflare Tunnel dropped the long POST at ~100s, wait for Unsloth to finish via generate-progress & recover from gallery!
+                    if (tunnelTimedOut) {
+                        writeEvent({ type: 'progress', active: true, phase: 'denoise', message: 'Tunnel keepalive active — waiting for local Unsloth GPU to finish...' });
+                        const maxRecoverMs = 12 * 60 * 1000;
+                        const recoverStart = Date.now();
+                        while (Date.now() - recoverStart < maxRecoverMs && !res.writableEnded) {
+                            await new Promise(r => setTimeout(r, 1800));
+                            const p = await unslothJson(baseUrl, '/api/inference/images/generate-progress', { token, timeoutMs: 5000 }).catch(() => null);
+                            if (p && p.ok && p.data) {
+                                if (Array.isArray(p.data.finished) && p.data.finished.length) {
+                                    lastFinishedIds = p.data.finished;
+                                }
+                                if (!p.data.active) break;
+                            } else {
+                                break;
+                            }
+                        }
+
+                        // Recover freshly generated images from Unsloth gallery
+                        const gal = await unslothJson(baseUrl, `/api/inference/images/gallery?limit=${Math.max(8, batchSize + 4)}`, { token, timeoutMs: 10000 }).catch(() => null);
+                        const galImages = Array.isArray(gal?.data?.images) ? gal.data.images : [];
+                        if (lastFinishedIds.length > 0) {
+                            rawImages = lastFinishedIds.map(id => galImages.find(g => g.id === id) || { id });
+                        } else {
+                            rawImages = galImages.filter(g => (Number(g.created_at) || 0) >= startedEpochSec - 5).slice(0, batchSize);
+                        }
+
+                        if (!rawImages.length) {
+                            finished = true;
+                            clearInterval(pollInterval);
+                            writeEvent({
+                                type: 'error',
+                                success: false,
+                                error: 'Tunnel connection timed out before Unsloth returned an image. Try a smaller resolution (e.g. 768×768) or faster 4-step GGUF model (FLUX.2-klein-4B).'
+                            });
+                            return res.end();
+                        }
+                    } else if (genRes.status === 409) {
+                        finished = true;
+                        clearInterval(pollInterval);
+                        writeEvent({ type: 'result', success: false, cancelled: true, error: 'Image generation was cancelled.' });
+                        return res.end();
+                    } else if (!genRes.ok) {
+                        finished = true;
+                        clearInterval(pollInterval);
+                        writeEvent({
+                            type: 'error',
+                            success: false,
+                            statusCode: genRes.status || 500,
+                            error: extractFastApiError(genRes.data, `Unsloth generation failed (HTTP ${genRes.status}).`)
+                        });
+                        return res.end();
+                    } else {
+                        rawImages = Array.isArray(genRes.data?.images) ? genRes.data.images : [];
+                    }
+
+                    finished = true;
+                    clearInterval(pollInterval);
+
+                    if (!rawImages.length) {
+                        writeEvent({ type: 'error', success: false, error: 'Unsloth returned no images.' });
+                        return res.end();
+                    }
+
+                    writeEvent({ type: 'progress', active: true, fraction: 0.98, phase: 'decode', message: 'Fetching full-resolution PNG from Unsloth...' });
+
+                    const outImages = await fetchUnslothGalleryImagesAsDataUrls(baseUrl, token, rawImages, {
+                        width,
+                        height,
+                        model: modelName,
+                        workflow: effectiveWorkflow,
+                        prompt
+                    });
+
+                    const elapsedMs = Date.now() - startedAt;
+                    console.log(`[Unsloth Image] Completed ${outImages.length} image(s) in ${(elapsedMs / 1000).toFixed(1)}s`);
+
+                    writeEvent({
+                        type: 'result',
+                        success: true,
+                        images: outImages,
+                        effectiveWorkflow,
+                        workflowNotice,
+                        model: modelName,
+                        elapsedMs
+                    });
+                    return res.end();
+                } catch (err) {
+                    finished = true;
+                    clearInterval(pollInterval);
+                    writeEvent({ type: 'error', success: false, error: err.message || 'Unsloth image generation failed' });
+                    return res.end();
+                }
+            }).catch((err) => {
+                sendJson(err.statusCode || 500, { success: false, error: err.message || 'Unsloth image generation failed' });
+            });
+            return;
+        }
+
+        return sendJson(404, { success: false, error: 'Unknown Unsloth proxy endpoint' });
     }
 
     // Serve Static Files (strict allowlist + in-memory gzip & ETag cache; never serves cookies.txt, server.js, .env, .git, etc.)
