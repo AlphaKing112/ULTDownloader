@@ -8375,6 +8375,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const primaryImg = document.getElementById('ai-ref-primary-img');
         const dimBadge = document.getElementById('ai-ref-dim-badge');
         const clearBtn = document.getElementById('btn-ai-clear-refs');
+        const polishRefBtn = document.getElementById('btn-ai-polish-ref');
         const strip = document.getElementById('ai-ref-strip');
 
         const hasRef = aiReferences.length > 0;
@@ -8382,6 +8383,7 @@ document.addEventListener('DOMContentLoaded', () => {
         emptyEl?.classList.toggle('hidden', hasRef);
         previewWrap?.classList.toggle('hidden', !hasRef);
         clearBtn?.classList.toggle('hidden', !hasRef);
+        polishRefBtn?.classList.toggle('hidden', !hasRef);
 
         if (!hasRef) {
             if (primaryImg) primaryImg.removeAttribute('src');
@@ -8639,23 +8641,280 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
+    // --- Instant 0s Quick Polish Engine (Color, Contrast, Brightness & Real Pixel Unsharp Mask) ---
+    const AI_POLISH_PRESETS = {
+        yt_pop: { color: 38, contrast: 18, brightness: 6, sharpen: 48 },
+        vivid:  { color: 62, contrast: 24, brightness: 4, sharpen: 55 },
+        crisp:  { color: 14, contrast: 12, brightness: 2, sharpen: 72 }
+    };
+    let aiPolishSourceUrl = '';
+    let aiPolishSourceImg = null;
+    let aiPolishSourcePromise = null;
+    let aiPolishCanvas = null;
+    let aiPolishRafId = 0;
+    let aiPolishPeeking = false;
+    let aiActivePolishPreset = '';
+
+    function getDefaultAiPolish() {
+        return { color: 0, contrast: 0, brightness: 0, sharpen: 0 };
+    }
+
+    function readAiPolishSliders() {
+        return {
+            color: parseInt(document.getElementById('ai-polish-color')?.value || '0', 10) || 0,
+            contrast: parseInt(document.getElementById('ai-polish-contrast')?.value || '0', 10) || 0,
+            brightness: parseInt(document.getElementById('ai-polish-brightness')?.value || '0', 10) || 0,
+            sharpen: parseInt(document.getElementById('ai-polish-sharpen')?.value || '0', 10) || 0
+        };
+    }
+
+    function isAiPolishNeutral(p) {
+        return !p || (p.color === 0 && p.contrast === 0 && p.brightness === 0 && p.sharpen === 0);
+    }
+
+    function syncAiPolishUIFromState(polish, presetId = '') {
+        const p = polish || getDefaultAiPolish();
+        const setSlider = (id, val, signed) => {
+            const input = document.getElementById(id);
+            const label = document.getElementById(`${id}-val`);
+            if (input) input.value = String(val);
+            if (label) label.textContent = `${signed && val > 0 ? '+' : ''}${val}%`;
+        };
+        setSlider('ai-polish-color', p.color, true);
+        setSlider('ai-polish-contrast', p.contrast, true);
+        setSlider('ai-polish-brightness', p.brightness, true);
+        setSlider('ai-polish-sharpen', p.sharpen, false);
+
+        aiActivePolishPreset = presetId;
+        document.querySelectorAll('#ai-polish-panel .ai-polish-preset-btn[data-preset]').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.preset === aiActivePolishPreset);
+        });
+    }
+
+    function ensureAiPolishSourceImage(rawDataUrl) {
+        if (!rawDataUrl) return Promise.resolve(null);
+        if (aiPolishSourceUrl === rawDataUrl && aiPolishSourceImg && aiPolishSourceImg.complete) {
+            return Promise.resolve(aiPolishSourceImg);
+        }
+        if (aiPolishSourceUrl === rawDataUrl && aiPolishSourcePromise) {
+            return aiPolishSourcePromise;
+        }
+        aiPolishSourceUrl = rawDataUrl;
+        aiPolishSourceImg = null;
+        aiPolishSourcePromise = new Promise((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+                if (aiPolishSourceUrl === rawDataUrl) {
+                    aiPolishSourceImg = img;
+                    aiPolishSourcePromise = null;
+                }
+                resolve(img);
+            };
+            img.onerror = () => {
+                if (aiPolishSourceUrl === rawDataUrl) aiPolishSourcePromise = null;
+                resolve(null);
+            };
+            img.src = rawDataUrl;
+        });
+        return aiPolishSourcePromise;
+    }
+
+    function renderPolishedCanvasFromImage(img, polish) {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) return null;
+
+        if (!aiPolishCanvas) aiPolishCanvas = document.createElement('canvas');
+        if (aiPolishCanvas.width !== w) aiPolishCanvas.width = w;
+        if (aiPolishCanvas.height !== h) aiPolishCanvas.height = h;
+
+        const ctx = aiPolishCanvas.getContext('2d', { willReadFrequently: true });
+        const bri = Math.max(20, 100 + (polish.brightness || 0));
+        const con = Math.max(20, 100 + (polish.contrast || 0));
+        const sat = Math.max(0, 100 + (polish.color || 0));
+
+        ctx.filter = `brightness(${bri}%) contrast(${con}%) saturate(${sat}%)`;
+        ctx.drawImage(img, 0, 0, w, h);
+        ctx.filter = 'none';
+
+        const sharpen = Math.max(0, Math.min(100, polish.sharpen || 0));
+        if (sharpen > 0) {
+            const imgData = ctx.getImageData(0, 0, w, h);
+            const d = imgData.data;
+            const n = w * h;
+            const luma = new Uint8Array(n);
+            for (let i = 0, p = 0; i < n; i++, p += 4) {
+                luma[i] = (d[p] * 77 + d[p + 1] * 150 + d[p + 2] * 29) >> 8;
+            }
+            const amount = (sharpen / 100) * 2.4;
+            for (let y = 1; y < h - 1; y++) {
+                const row = y * w;
+                for (let x = 1; x < w - 1; x++) {
+                    const idx = row + x;
+                    const avg = (luma[idx - 1] + luma[idx + 1] + luma[idx - w] + luma[idx + w]) * 0.25;
+                    const diff = luma[idx] - avg;
+                    if (diff > -1.5 && diff < 1.5) continue;
+                    const boost = diff * amount;
+                    const p = idx << 2;
+                    d[p] = d[p] + boost;
+                    d[p + 1] = d[p + 1] + boost;
+                    d[p + 2] = d[p + 2] + boost;
+                }
+            }
+            ctx.putImageData(imgData, 0, 0);
+        }
+
+        return aiPolishCanvas;
+    }
+
+    async function applyAiPolishRender({ lossless = false } = {}) {
+        const targetItem = aiCurrentResult;
+        if (!targetItem) return;
+        const rawUrl = targetItem.rawDataUrl || targetItem.dataUrl;
+        if (!rawUrl) return;
+        targetItem.rawDataUrl = rawUrl;
+
+        const polish = readAiPolishSliders();
+        targetItem.polish = { ...polish };
+        targetItem.polishPreset = aiActivePolishPreset;
+
+        if (isAiPolishNeutral(polish)) {
+            targetItem.dataUrl = rawUrl;
+            targetItem.polishNeedsLossless = false;
+            if (!aiPolishPeeking) {
+                const imgEl = document.getElementById('ai-result-img');
+                if (imgEl) imgEl.src = rawUrl;
+                syncAiCompareImages();
+            }
+            if (lossless) renderAiHistoryStrip();
+            return;
+        }
+
+        const img = await ensureAiPolishSourceImage(rawUrl);
+        if (!img || aiCurrentResult !== targetItem) return;
+
+        const canvas = renderPolishedCanvasFromImage(img, polish);
+        if (!canvas) return;
+
+        const outUrl = lossless
+            ? canvas.toDataURL('image/png')
+            : canvas.toDataURL('image/jpeg', 0.92);
+
+        targetItem.dataUrl = outUrl;
+        targetItem.polishNeedsLossless = !lossless;
+
+        if (!aiPolishPeeking) {
+            const imgEl = document.getElementById('ai-result-img');
+            if (imgEl) imgEl.src = outUrl;
+            syncAiCompareImages();
+        }
+        if (lossless) renderAiHistoryStrip();
+    }
+
+    async function ensurePolishedLosslessPng() {
+        if (aiCurrentResult?.polishNeedsLossless) {
+            await applyAiPolishRender({ lossless: true });
+        }
+        return aiCurrentResult?.dataUrl || '';
+    }
+
+    window.onAiPolishSliderInput = function() {
+        const p = readAiPolishSliders();
+        syncAiPolishUIFromState(p, '');
+        if (aiPolishRafId) cancelAnimationFrame(aiPolishRafId);
+        aiPolishRafId = requestAnimationFrame(() => {
+            aiPolishRafId = 0;
+            applyAiPolishRender({ lossless: false });
+        });
+    };
+
+    window.onAiPolishSliderCommit = function() {
+        if (aiPolishRafId) {
+            cancelAnimationFrame(aiPolishRafId);
+            aiPolishRafId = 0;
+        }
+        applyAiPolishRender({ lossless: true });
+    };
+
+    window.applyAiPolishPreset = function(presetId) {
+        const preset = AI_POLISH_PRESETS[presetId];
+        if (!preset || !aiCurrentResult) return;
+        syncAiPolishUIFromState(preset, presetId);
+        applyAiPolishRender({ lossless: true });
+    };
+
+    window.resetAiPolish = function() {
+        if (!aiCurrentResult) return;
+        syncAiPolishUIFromState(getDefaultAiPolish(), '');
+        applyAiPolishRender({ lossless: true });
+    };
+
+    window.peekAiPolishOriginal = function(showRaw) {
+        if (!aiCurrentResult) return;
+        aiPolishPeeking = Boolean(showRaw);
+        const btn = document.getElementById('btn-ai-polish-peek');
+        btn?.classList.toggle('peeking', aiPolishPeeking);
+        const imgEl = document.getElementById('ai-result-img');
+        if (imgEl) {
+            imgEl.src = aiPolishPeeking
+                ? (aiCurrentResult.rawDataUrl || aiCurrentResult.dataUrl)
+                : aiCurrentResult.dataUrl;
+        }
+    };
+
+    window.sendRefToQuickPolish = function() {
+        if (!aiReferences.length) {
+            showAiStageNotice('Paste or upload an image on the left first to polish it!', 'info');
+            return;
+        }
+        const ref = aiReferences[0];
+        const entry = {
+            id: `polish_${Date.now()}`,
+            dataUrl: ref.dataUrl,
+            rawDataUrl: ref.dataUrl,
+            width: ref.width,
+            height: ref.height,
+            seed: null,
+            steps: null,
+            model: 'Quick Polish',
+            workflow: 'polish',
+            prompt: ref.label || 'polished_image',
+            refDataUrl: ref.dataUrl,
+            polish: getDefaultAiPolish(),
+            polishPreset: ''
+        };
+        aiHistory.unshift(entry);
+        if (aiHistory.length > 24) aiHistory = aiHistory.slice(0, 24);
+        window.setAiStageViewMode('split');
+        renderAiResultItem(entry);
+        showAiStageNotice('Loaded into <strong>Quick Polish (0s)</strong> — click <strong>🔥 YT Pop</strong> or drag Color &amp; Sharpen below, then Copy or Save PNG!', 'info');
+    };
+
     function renderAiResultItem(item) {
+        if (!item.rawDataUrl) item.rawDataUrl = item.dataUrl;
+        if (!item.polish) item.polish = getDefaultAiPolish();
         aiCurrentResult = item;
+        aiPolishPeeking = false;
         const emptyEl = document.getElementById('ai-result-empty');
         const imgWrap = document.getElementById('ai-result-img-wrap');
         const imgEl = document.getElementById('ai-result-img');
         const dimBadge = document.getElementById('ai-result-dim-badge');
         const metaEl = document.getElementById('ai-result-meta');
+        const polishPanel = document.getElementById('ai-polish-panel');
         const viewToggle = document.getElementById('ai-view-toggle');
 
         emptyEl?.classList.add('hidden');
         imgWrap?.classList.remove('hidden');
+        polishPanel?.classList.remove('hidden');
         document.getElementById('ai-live-badge')?.classList.add('hidden');
         if (imgEl) imgEl.src = item.dataUrl;
         if (dimBadge) {
             dimBadge.textContent = `${item.width}×${item.height}`;
             dimBadge.classList.remove('hidden');
         }
+
+        syncAiPolishUIFromState(item.polish, item.polishPreset || '');
+        ensureAiPolishSourceImage(item.rawDataUrl);
 
         document.getElementById('btn-ai-use-as-ref')?.classList.remove('hidden');
         document.getElementById('btn-ai-copy-result')?.classList.remove('hidden');
@@ -8753,22 +9012,26 @@ document.addEventListener('DOMContentLoaded', () => {
 
     window.useGeneratedAsAiReference = async function() {
         if (!aiCurrentResult?.dataUrl) return;
-        await addAiReferenceFromBlob(aiCurrentResult.dataUrl, { replacePrimary: true, label: 'Previous Output' });
+        const finalUrl = await ensurePolishedLosslessPng();
+        await addAiReferenceFromBlob(finalUrl, { replacePrimary: true, label: 'Previous Output' });
         window.setAiStageViewMode('split');
         showAiStageNotice('Moved generated result into <strong>Reference Image</strong> — describe your next refinement and click Generate!', 'info');
     };
 
-    window.downloadGeneratedAiImage = function() {
+    window.downloadGeneratedAiImage = async function() {
         if (!aiCurrentResult?.dataUrl) return;
+        const finalUrl = await ensurePolishedLosslessPng();
         const slug = sanitizeFilename((aiCurrentResult.prompt || 'unsloth_image').slice(0, 42)) || 'unsloth_image';
         const seedTag = aiCurrentResult.seed != null ? `_s${aiCurrentResult.seed}` : '';
-        triggerFileDownload(aiCurrentResult.dataUrl, `${slug}${seedTag}.png`, { showReadyBar: false });
+        const polishTag = !isAiPolishNeutral(aiCurrentResult.polish) ? '_polished' : '';
+        triggerFileDownload(finalUrl, `${slug}${seedTag}${polishTag}.png`, { showReadyBar: false });
     };
 
     window.copyGeneratedAiImage = async function() {
         if (!aiCurrentResult?.dataUrl) return;
         try {
-            const resp = await fetch(aiCurrentResult.dataUrl);
+            const finalUrl = await ensurePolishedLosslessPng();
+            const resp = await fetch(finalUrl);
             const blob = await resp.blob();
             await navigator.clipboard.write([new ClipboardItem({ [blob.type || 'image/png']: blob })]);
             const btn = document.getElementById('btn-ai-copy-result');
@@ -8783,12 +9046,13 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
-    window.openAiLightbox = function() {
+    window.openAiLightbox = async function() {
         if (!aiCurrentResult?.dataUrl) return;
+        const finalUrl = await ensurePolishedLosslessPng();
         const overlay = document.getElementById('ai-lightbox-overlay');
         const img = document.getElementById('ai-lightbox-img');
         const cap = document.getElementById('ai-lightbox-caption');
-        if (img) img.src = aiCurrentResult.dataUrl;
+        if (img) img.src = finalUrl;
         if (cap) cap.textContent = `${aiCurrentResult.width}×${aiCurrentResult.height} · ${aiCurrentResult.workflow || 'reference'} · ${(aiCurrentResult.prompt || '').slice(0, 120)}`;
         overlay?.classList.remove('hidden');
     };

@@ -28,7 +28,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <!-- FontAwesome Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="style.css?v=6.0">
+    <link rel="stylesheet" href="style.css?v=6.1">
 </head>
 <body>
     <div class="app-container studio-app">
@@ -1887,6 +1887,9 @@
                                     <button type="button" class="ai-mini-btn" id="btn-ai-grab-vod-frame" onclick="grabVodFrameAsAiReference()" title="Capture current frame from the VOD Player as reference">
                                         <i class="fa-solid fa-camera"></i> VOD Frame
                                     </button>
+                                    <button type="button" class="ai-mini-btn accent hidden" id="btn-ai-polish-ref" onclick="sendRefToQuickPolish()" title="Open this image in Quick Polish for instant 0s Color & Sharpen sliders (no AI wait)">
+                                        <i class="fa-solid fa-sliders"></i> Polish
+                                    </button>
                                     <button type="button" class="ai-mini-btn danger hidden" id="btn-ai-clear-refs" onclick="clearAllAiReferences()" title="Clear reference image(s)">
                                         <i class="fa-solid fa-trash-can"></i>
                                     </button>
@@ -1959,6 +1962,41 @@
                                             <span id="ai-generating-overlay-text">Generating new image...</span>
                                         </div>
                                     </div>
+                                </div>
+                            </div>
+
+                            <!-- Instant 0s Quick Polish Bar (Color, Contrast, Brightness & Real Pixel Sharpen) -->
+                            <div class="ai-polish-panel hidden" id="ai-polish-panel">
+                                <div class="ai-polish-header">
+                                    <span class="ai-polish-title">
+                                        <i class="fa-solid fa-wand-magic-sparkles" style="color:#22d3ee;"></i>
+                                        Quick Polish <small>Instant 0s</small>
+                                    </span>
+                                    <div class="ai-polish-presets">
+                                        <button type="button" class="ai-polish-preset-btn" data-preset="yt_pop" onclick="applyAiPolishPreset('yt_pop')" title="Punchy YouTube thumbnail pop (vibrant color + crisp sharpness)">🔥 YT Pop</button>
+                                        <button type="button" class="ai-polish-preset-btn" data-preset="vivid" onclick="applyAiPolishPreset('vivid')" title="Extra colorful neon & fireworks boost">🌈 Vivid</button>
+                                        <button type="button" class="ai-polish-preset-btn" data-preset="crisp" onclick="applyAiPolishPreset('crisp')" title="Ultra-sharp detail without heavy color boost">🔪 Crisp HD</button>
+                                        <button type="button" class="ai-polish-preset-btn peek" id="btn-ai-polish-peek" onpointerdown="peekAiPolishOriginal(true)" onpointerup="peekAiPolishOriginal(false)" onpointerleave="peekAiPolishOriginal(false)" onpointercancel="peekAiPolishOriginal(false)" title="Press & hold to compare against the original image">👁 Hold Raw</button>
+                                        <button type="button" class="ai-polish-preset-btn reset" onclick="resetAiPolish()" title="Reset all polish sliders back to original">↺ Reset</button>
+                                    </div>
+                                </div>
+                                <div class="ai-polish-sliders">
+                                    <label class="ai-polish-slider-item">
+                                        <span>Color <strong id="ai-polish-color-val">0%</strong></span>
+                                        <input type="range" id="ai-polish-color" min="-50" max="100" step="1" value="0" oninput="onAiPolishSliderInput()" onchange="onAiPolishSliderCommit()">
+                                    </label>
+                                    <label class="ai-polish-slider-item">
+                                        <span>Contrast <strong id="ai-polish-contrast-val">0%</strong></span>
+                                        <input type="range" id="ai-polish-contrast" min="-40" max="60" step="1" value="0" oninput="onAiPolishSliderInput()" onchange="onAiPolishSliderCommit()">
+                                    </label>
+                                    <label class="ai-polish-slider-item">
+                                        <span>Brightness <strong id="ai-polish-brightness-val">0%</strong></span>
+                                        <input type="range" id="ai-polish-brightness" min="-30" max="40" step="1" value="0" oninput="onAiPolishSliderInput()" onchange="onAiPolishSliderCommit()">
+                                    </label>
+                                    <label class="ai-polish-slider-item">
+                                        <span>Sharpen <strong id="ai-polish-sharpen-val">0%</strong></span>
+                                        <input type="range" id="ai-polish-sharpen" min="0" max="100" step="1" value="0" oninput="onAiPolishSliderInput()" onchange="onAiPolishSliderCommit()">
+                                    </label>
                                 </div>
                             </div>
 
@@ -2181,6 +2219,6 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-    <script src="app.js?v=7.1"></script>
+    <script src="app.js?v=7.2"></script>
 </body>
 </html>
